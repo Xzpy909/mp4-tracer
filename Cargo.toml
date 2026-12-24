@@ -1,0 +1,20 @@
+[package]
+name = "mp4-tracer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Reads MP4 and MOV files, in safe Rust with no dependencies"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+# For tests/fuzz.rs.
+[profile.fuzz]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

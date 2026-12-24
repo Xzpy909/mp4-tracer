@@ -1,0 +1,223 @@
+//! Makes files with many codecs and layouts, and compares with what `ffprobe`
+//! reads from them. This needs FFmpeg:
+//!
+//! ```sh
+//! cargo test --release --test ffmpeg_sweep -- --ignored --nocapture
+//! ```
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{crc32, open};
+use mp4_tracer::{Codec, Track};
+
+const X264: &str = "-c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p";
+
+/// Position, size, time, decoding time, whether it is a key frame, and CRC-32.
+type Packet = (u64, u64, i64, i64, bool, String);
+
+fn run(program: &str, arguments: &str, path: &Path) -> Vec<u8> {
+    let mut command = Command::new(program);
+    command.args(["-v", "error"]);
+    command.args(arguments.split_whitespace()).arg(path);
+    let output = command.output().expect("FFmpeg is not installed");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{arguments}: {errors}");
+    output.stdout
+}
+
+fn packets_of_ffmpeg(path: &Path) -> Vec<Vec<Packet>> {
+    let arguments = "-show_data_hash crc32 -of compact=p=0 -show_entries \
+        packet=stream_index,pts,dts,size,pos,flags,data_hash";
+    let output = String::from_utf8(run("ffprobe", arguments, path)).unwrap();
+    let mut streams = Vec::new();
+    for line in output.lines().filter(|line| !line.is_empty()) {
+        let field = |name: &str| {
+            let mut fields = line.split('|').filter_map(|field| field.split_once('='));
+            let found = fields.find(|field| field.0 == name);
+            found.unwrap_or_else(|| panic!("{name} in {line}")).1
+        };
+        let stream: usize = field("stream_index").parse().unwrap();
+        if streams.len() <= stream {
+            streams.resize(stream + 1, Vec::new());
+        }
+        streams[stream].push((
+            field("pos").parse().unwrap(),
+            field("size").parse().unwrap(),
+            field("pts").parse().unwrap(),
+            field("dts").parse().unwrap(),
+            field("flags").starts_with('K'),
+            field("data_hash").replace("CRC32:", ""),
+        ));
+    }
+    streams
+}
+
+/// Where the data of a stream is, without where one packet ends and the next
+/// begins.
+fn ranges(packets: &[Packet]) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for packet in packets {
+        match ranges.last_mut() {
+            Some(last) if last.1 == packet.0 => last.1 += packet.1,
+            _ => ranges.push((packet.0, packet.0 + packet.1)),
+        }
+    }
+    ranges
+}
+
+fn compare(name: &str, path: &Path, expected_codecs: &[Codec]) {
+    let data = std::fs::read(path).unwrap();
+    let mut reader = open(&data).unwrap();
+    let codec = |track: &Track| track.descriptions()[0].codec();
+    let codecs: Vec<_> = reader.tracks().iter().map(codec).collect();
+    assert_eq!(codecs, expected_codecs, "{name}");
+
+    let mut ours = vec![Vec::new(); codecs.len()];
+    while let Some(packet) = reader.next_packet().unwrap() {
+        let sample = packet.sample;
+        ours[packet.track].push((
+            sample.offset,
+            sample.size.into(),
+            sample.time,
+            sample.decode_time,
+            sample.is_key,
+            format!("{:08x}", crc32(&packet.data)),
+        ));
+    }
+    let mut theirs = packets_of_ffmpeg(path);
+    for (index, (ours, theirs)) in ours.iter().zip(&mut theirs).enumerate() {
+        // FFmpeg makes other blocks of audio with a constant rate.
+        if ours.len() != theirs.len() {
+            assert!(index == 1, "{name}: {} of {}", ours.len(), theirs.len());
+            assert_eq!(ranges(ours), ranges(theirs), "{name}");
+            assert_eq!(ours[0].2, theirs[0].2, "{name}");
+            continue;
+        }
+        // It also moves tracks that have samples to present before their
+        // decoding time, so that there are none.
+        let shift = theirs[0].2 - ours[0].2;
+        if name.contains("negative_cts") {
+            theirs.iter_mut().for_each(|packet| packet.2 -= shift);
+        }
+        for (number, (ours, theirs)) in ours.iter().zip(theirs.iter()).enumerate() {
+            assert_eq!(ours, theirs, "{name}: track {index}, sample {number}");
+        }
+    }
+    assert_eq!(ours.len(), theirs.len(), "{name}");
+}
+
+#[test]
+#[ignore = "needs FFmpeg"]
+fn matches_ffmpeg() {
+    use Codec::{
+        ALaw, Aac, Ac3, Alac, Av1, Eac3, Flac, Hevc, Jpeg, Mp3, Mpeg2Video, Mpeg4Video, MuLaw,
+        Opus, Other, Pcm, ProRes, Vp9,
+    };
+    const FRAGMENTS: &str = "-movflags +frag_keyframe";
+    let directory = std::env::temp_dir().join(format!("mp4-tracer-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = |extension: &str| -> PathBuf { directory.join(format!("clip.{extension}")) };
+    let mut count = 0;
+    let mut check = |extension: &str, options: &str, codecs: [Codec; 2]| {
+        let input = "-y -f lavfi -i testsrc2=size=64x48:rate=10:duration=2 \
+            -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2";
+        let path = path(extension);
+        run("ffmpeg", &format!("{input} {options}"), &path);
+        compare(&format!("{extension} {options}"), &path, &codecs);
+        count += 1;
+    };
+
+    // Layouts of the file.
+    for extension in ["mp4", "mov"] {
+        for layout in [
+            "",
+            "-movflags +faststart",
+            FRAGMENTS,
+            "-movflags +frag_keyframe+empty_moov",
+            "-movflags +frag_keyframe+empty_moov+default_base_moof",
+            "-movflags +frag_keyframe+empty_moov+separate_moof",
+            "-movflags +frag_keyframe+empty_moov+omit_tfhd_offset",
+            "-movflags +frag_keyframe+empty_moov+negative_cts_offsets",
+            "-movflags +frag_every_frame+empty_moov",
+            "-movflags +frag_keyframe+delay_moov",
+            "-movflags +dash+delay_moov",
+            "-use_editlist 0",
+            "-video_track_timescale 90000 -movie_timescale 12345",
+            "-output_ts_offset 0.7",
+        ] {
+            let options = format!("{X264} -c:a aac {layout}");
+            check(extension, &options, [Codec::H264, Aac]);
+        }
+    }
+
+    // Codecs.
+    for (extension, options, codecs) in [
+        (
+            "mp4",
+            "-c:v libx265 -x265-params log-level=0 -c:a ac3",
+            [Hevc, Ac3],
+        ),
+        (
+            "mov",
+            "-c:v libx265 -x265-params log-level=0 -tag:v hvc1 -c:a eac3",
+            [Hevc, Eac3],
+        ),
+        (
+            "mp4",
+            "-c:v libaom-av1 -cpu-used 8 -c:a libopus",
+            [Av1, Opus],
+        ),
+        ("mp4", "-c:v libvpx-vp9 -c:a flac", [Vp9, Flac]),
+        ("mp4", "-c:v mpeg4 -bf 2 -c:a libmp3lame", [Mpeg4Video, Mp3]),
+        ("mp4", "-c:v mpeg2video -c:a alac", [Mpeg2Video, Alac]),
+        ("mov", "-c:v mpeg2video -c:a libmp3lame", [Mpeg2Video, Mp3]),
+        ("mov", "-c:v prores_ks -c:a alac", [ProRes, Alac]),
+        ("mov", "-c:v mjpeg -c:a aac", [Jpeg, Aac]),
+    ] {
+        check(extension, options, codecs);
+    }
+
+    // Audio with a constant rate.
+    for (audio, codec) in [
+        ("pcm_u8", Pcm),
+        ("pcm_s8", Pcm),
+        ("pcm_s16le", Pcm),
+        ("pcm_s16be", Pcm),
+        ("pcm_s24le", Pcm),
+        ("pcm_s24be", Pcm),
+        ("pcm_s32le", Pcm),
+        ("pcm_f32le", Pcm),
+        ("pcm_f64be", Pcm),
+        ("pcm_mulaw", MuLaw),
+        ("pcm_alaw", ALaw),
+        ("adpcm_ima_qt", Other),
+        ("adpcm_ms", Other),
+    ] {
+        for more in [
+            "-ac 1",
+            "-ac 2",
+            "-ac 2 -movflags +frag_keyframe+empty_moov",
+        ] {
+            check(
+                "mov",
+                &format!("{X264} -c:a {audio} {more}"),
+                [Codec::H264, codec],
+            );
+        }
+    }
+    let high_rate = "-ar 96000 -ac 6 -c:a pcm_s24le";
+    check("mov", &format!("{X264} {high_rate}"), [Codec::H264, Pcm]);
+    for audio in ["pcm_s16le", "pcm_s24be", "pcm_f32le"] {
+        check(
+            "mp4",
+            &format!("{X264} -c:a {audio} -ac 2"),
+            [Codec::H264, Pcm],
+        );
+    }
+
+    std::fs::remove_dir_all(&directory).unwrap();
+    println!("{count} files");
+}
