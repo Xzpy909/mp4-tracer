@@ -7,4 +7,97 @@
 
 # mp4-tracer
 
-An MP4 container library in Rust. It is at the very start: there is no code here yet.
+Reads MP4 and MOV files, in safe Rust with no dependencies. It finds the video,
+sound and text tracks of a file and gives their contents to a decoder. It does
+not decode anything itself, and it does not write files.
+
+It is written from the public specifications: the ISO base media file format
+(ISO/IEC 14496-12) and Apple's QuickTime File Format.
+
+## What works
+
+| | |
+|---|---|
+| Files | MP4, M4A, MOV and similar, with the header at the start or at the end, and fragmented files |
+| Video | H.264, HEVC, AV1, VP8, VP9, MPEG-1, MPEG-2, MPEG-4, H.263, ProRes, JPEG |
+| Sound | AAC, MP3, AC-3, E-AC-3, DTS, Opus, Vorbis, FLAC, ALAC, uncompressed audio, µ-law, A-law |
+| Other codecs | Samples and the type in the file, without the decoder configuration |
+| Times | Presentation and decoding times, with the start of the track from its edit list |
+| Seeking | To the last key frame before a time |
+| Also | Size, pixel aspect, rotation, language |
+
+Files that are damaged or cut short give what is still there. A recording that
+was interrupted before its header was written cannot be read.
+
+Not supported: compressed headers and data in other files, both of which only
+very old MOV files have, and encrypted tracks. Of an edit list with several
+parts, only the first one has an effect on the times; `Track::edits` returns all.
+
+## Use
+
+```rust
+use std::{fs::File, time::Duration};
+use mp4_tracer::{Reader, TrackKind};
+
+let mut reader = Reader::open(File::open("clip.mp4")?)?;
+let mut tracks = reader.tracks().iter();
+let video = tracks.position(|track| track.kind() == TrackKind::Video).unwrap();
+
+// What the decoder needs to know first, for example the contents of `avcC`.
+let config = reader.tracks()[video].descriptions()[0].config();
+
+reader.select(&[video]);
+reader.seek(Duration::from_secs(10));
+while let Some(packet) = reader.next_packet()? {
+    // `packet.data` is one picture as it is in the file, and
+    // `packet.sample.time` is when to show it.
+}
+```
+
+With [r264-tracer](https://github.com/Xzpy909/r264-tracer), `config` goes to
+`Decoder::configure`, and each packet to
+`Decoder::decode_sample(&packet.data, Some(packet.sample.time))`. Call
+`Decoder::reset` after a seek.
+
+If a track has several descriptions, `packet.sample.description` tells which one
+a sample needs.
+
+To see what is in a file:
+
+```sh
+cargo run --release --example info -- clip.mp4
+```
+
+## Plan
+
+1. **Reading** (done): tracks, samples, times and seeking, in MP4, MOV and
+   fragmented files.
+2. **More from the file**: titles and other metadata, cover pictures, chapters,
+   edit lists with several parts.
+3. **Speed**: opening long files faster and with less memory.
+
+## Tests
+
+`cargo test` needs nothing but Rust. The files in `tests/data` were made with
+`tests/data/generate.sh` from synthetic pictures and sound, and are compared with
+what FFmpeg reads from them. `tests/structure.rs` builds files by hand for what
+FFmpeg does not write.
+
+Two larger tests run on request. One makes 80 files with FFmpeg, in many layouts
+and with many codecs, and compares every sample:
+
+```sh
+cargo test --release --test ffmpeg_sweep -- --ignored
+```
+
+The other reads damaged files with overflow checks on, and fails if any of them
+causes a panic:
+
+```sh
+cargo test --profile fuzz --test fuzz -- --ignored --nocapture
+```
+
+## License
+
+Either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.
