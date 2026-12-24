@@ -5,7 +5,7 @@ use crate::boxes::{Fields, find};
 use crate::fragment::{Defaults, add_fragment};
 use crate::source::Source;
 use crate::track::Budget;
-use crate::{Error, Result, Sample, Track};
+use crate::{Error, Format, Result, Sample, Track};
 
 /// An open MP4 or MOV file.
 ///
@@ -13,10 +13,11 @@ use crate::{Error, Result, Sample, Track};
 /// through several tracks at once, use [`Reader::next_packet`].
 pub struct Reader<R> {
     source: Source<R>,
+    format: Format,
     tracks: Vec<Track>,
     /// For each track, the index of its next sample for `next_packet`, or
     /// `None` if it is not selected.
-    positions: Vec<Option<usize>>,
+    pub(crate) positions: Vec<Option<usize>>,
 }
 
 /// A sample together with its data.
@@ -54,12 +55,21 @@ impl<R: Read + Seek> Reader<R> {
         let mut tracks = None;
         let mut defaults = Vec::new();
         let mut data = Vec::new();
+        // Only old MOV files do not tell.
+        let mut format = Format::Mov;
         let mut position = 0;
         while let Some((kind, start, end)) = top_level_box(&mut source, position)? {
             if position == 0 && !is_mp4(&[&[0; 4], &kind[..]].concat()) {
                 return Err(Error::UnknownFormat);
             }
             match (&kind, &mut tracks) {
+                (b"ftyp", None) if end - start >= 4 => {
+                    let mut brand = [0; 4];
+                    source.read_at(start, &mut brand)?;
+                    if &brand != b"qt  " {
+                        format = Format::Mp4;
+                    }
+                }
                 (b"moov", None) => {
                     source.read_to(start, end - start, &mut data)?;
                     let moov = Fields(&data);
@@ -77,16 +87,26 @@ impl<R: Read + Seek> Reader<R> {
             }
             position = end;
         }
-        let tracks = match tracks {
+        let mut tracks = match tracks {
             Some(tracks) => tracks,
             None if position == 0 => return Err(Error::UnknownFormat),
             None => return Err(Error::NoMovie),
         };
+        for description in tracks.iter_mut().flat_map(|track| &mut track.descriptions) {
+            description.set_format_of_file(format);
+        }
         Ok(Reader {
             source,
+            format,
             positions: vec![Some(0); tracks.len()],
             tracks,
         })
+    }
+
+    /// Whether it is an MP4 or a MOV file. Similar files such as M4A and 3GP count
+    /// as MP4.
+    pub fn format(&self) -> Format {
+        self.format
     }
 
     /// All tracks. Other methods take an index in this list.

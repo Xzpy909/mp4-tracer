@@ -1,4 +1,4 @@
-//! Reads many damaged files. Run it with overflow checks:
+//! Reads and copies many damaged files. Run it with overflow checks:
 //!
 //! ```sh
 //! cargo test --profile fuzz --test fuzz -- --ignored --nocapture
@@ -11,7 +11,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{CLIPS, Random, clip, read_all};
+use common::{CLIPS, Random, clip, copy, open, read_all};
+use mp4_tracer::Format;
 
 #[test]
 #[ignore = "takes a minute"]
@@ -30,6 +31,10 @@ fn damaged_files() {
             random.damage(&mut data);
             let start = Instant::now();
             read_all(&data);
+            let format = [Format::Mp4, Format::Mov][random.below(2)];
+            if let Ok(copied) = copy(&data, format) {
+                assert!(open(&copied).is_ok());
+            }
             start.elapsed()
         });
         longest = longest.max(result.unwrap_or_else(|_| panic!("seed {seed}")));

@@ -21,6 +21,22 @@ impl fmt::Debug for FourCc {
     }
 }
 
+/// Adds a box to the end of `out`, with the contents that `fill` adds. They have
+/// to be shorter than 4 GiB.
+pub(crate) fn put_box(out: &mut Vec<u8>, kind: &[u8; 4], fill: impl FnOnce(&mut Vec<u8>)) {
+    let start = out.len();
+    out.extend([0; 4]);
+    out.extend(kind);
+    fill(out);
+    let size = (out.len() - start) as u32;
+    out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+}
+
+/// Adds numbers with 32 bits.
+pub(crate) fn put_u32s(out: &mut Vec<u8>, values: &[u32]) {
+    out.extend(values.iter().flat_map(|value| value.to_be_bytes()));
+}
+
 /// Takes big-endian numbers from the start of some data.
 #[derive(Clone, Copy)]
 pub(crate) struct Fields<'a>(pub &'a [u8]);

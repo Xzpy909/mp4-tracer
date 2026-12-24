@@ -1,5 +1,6 @@
 //! Makes files with many codecs and layouts, and compares with what `ffprobe`
-//! reads from them. This needs FFmpeg:
+//! reads from them. Then copies them to new files, which FFmpeg has to read and
+//! decode in the same way. This needs FFmpeg:
 //!
 //! ```sh
 //! cargo test --release --test ffmpeg_sweep -- --ignored --nocapture
@@ -9,9 +10,10 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{crc32, open};
-use mp4_tracer::{Codec, Track};
+use common::{copy, crc32, open};
+use mp4_tracer::{Codec, Error, Format, Track};
 
 const X264: &str = "-c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p";
 
@@ -109,6 +111,93 @@ fn compare(name: &str, path: &Path, expected_codecs: &[Codec]) {
     assert_eq!(ours.len(), theirs.len(), "{name}");
 }
 
+/// What FFmpeg decodes from a file, in one of its formats for checksums. With
+/// `framemd5` these are all pictures and blocks of sound with their times.
+fn decoded(path: &Path, output: &str) -> Vec<String> {
+    // The path goes last, but this has to say what to do with it.
+    let mut command = Command::new("ffmpeg");
+    command
+        .args(["-v", "warning", "-threads", "1", "-i"])
+        .arg(path);
+    let output = command.args(output.split(' ')).arg("-").output();
+    let output = output.expect("FFmpeg is not installed");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    let mut errors = errors.lines();
+    // MP4 does not tell where the channels belong.
+    let error = errors.find(|line| !line.contains("Guessed Channel Layout"));
+    assert_eq!(error, None, "{path:?}");
+    assert!(output.status.success(), "{path:?}");
+    let output = String::from_utf8(output.stdout).unwrap();
+    let lines = output.lines().filter(|line| !line.starts_with('#'));
+    lines.map(String::from).collect()
+}
+
+/// Whether a codec cannot be in one of the formats.
+fn is_impossible(codec: Codec, format: Format) -> bool {
+    use Codec::{ALaw, Flac, MuLaw, Opus, Other, ProRes};
+    match format {
+        Format::Mp4 => matches!(codec, ProRes | MuLaw | ALaw | Other),
+        Format::Mov => matches!(codec, Opus | Flac),
+    }
+}
+
+fn check_copies(name: &str, path: &Path, codecs: &[Codec]) {
+    let data = std::fs::read(path).unwrap();
+    let source = open(&data).unwrap().format();
+    const FRAMES: &str = "-map 0 -f framemd5";
+    let source_path = path;
+    let original = decoded(path, FRAMES);
+    for (format, extension) in [(Format::Mp4, "mp4"), (Format::Mov, "mov")] {
+        let name = format!("{name}, copied to {extension}");
+        let copied = match copy(&data, format) {
+            Ok(copied) => copied,
+            // FFmpeg makes a pause after the first packet here.
+            Err(Error::Unsupported(_)) if name.contains("adpcm_ms -ac 2 -movflags") => continue,
+            Err(Error::Unsupported(_)) if source != format => {
+                let is_impossible = codecs.iter().any(|&codec| is_impossible(codec, format));
+                let is_8_bit = format == Format::Mp4 && name.contains("8 ");
+                assert!(is_impossible || is_8_bit, "{name}");
+                continue;
+            }
+            Err(error) => panic!("{name}: {error}"),
+        };
+        let path = path.with_extension(format!("copy.{extension}"));
+        std::fs::write(&path, copied).unwrap();
+        compare(&name, &path, codecs);
+        let copy = decoded(&path, FRAMES);
+        let hashes = |lines: &[String]| {
+            let hash = |line: &String| [&line[..1], line.rsplit(',').next().unwrap()].concat();
+            let mut hashes: Vec<_> = lines.iter().map(hash).collect();
+            // Only by the number of the stream.
+            hashes.sort_by_key(|hash| hash.as_bytes()[0]);
+            hashes
+        };
+        if name.contains("negative_cts") {
+            // FFmpeg shows the pictures of the original one too late.
+            assert!(hashes(&copy) == hashes(&original), "{name}");
+        } else if name.contains("frag_every_frame") {
+            // It leaves out sound of the original with the same time twice.
+            let is_there = |line| copy.contains(line);
+            assert!(original.iter().all(is_there), "{name}");
+        } else if copy != original {
+            // Uncompressed audio can come in other blocks.
+            assert!(name.contains("-c:a pcm"), "{name}");
+            let pictures = |lines: &[String]| -> Vec<String> {
+                let pictures = lines.iter().filter(|line| line.starts_with('0'));
+                pictures.cloned().collect()
+            };
+            assert!(pictures(&copy) == pictures(&original), "{name}");
+            const SOUND: &str = "-map 0:a -f md5";
+            // FFmpeg writes a wrong number of bits here, and then reads noise.
+            // The copy has the right one.
+            let is_noise = source == Format::Mp4 && name.contains("pcm_s24");
+            let is_same = decoded(&path, SOUND) == decoded(source_path, SOUND);
+            assert_eq!(is_same, !is_noise, "{name}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 #[test]
 #[ignore = "needs FFmpeg"]
 fn matches_ffmpeg() {
@@ -119,15 +208,22 @@ fn matches_ffmpeg() {
     const FRAGMENTS: &str = "-movflags +frag_keyframe";
     let directory = std::env::temp_dir().join(format!("mp4-tracer-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let path = |extension: &str| -> PathBuf { directory.join(format!("clip.{extension}")) };
-    let mut count = 0;
-    let mut check = |extension: &str, options: &str, codecs: [Codec; 2]| {
+    let path = |number: usize, extension: &str| -> PathBuf {
+        directory.join(format!("clip{number}.{extension}"))
+    };
+    let mut files = Vec::new();
+    let mut check = |extension: &'static str, options: &str, codecs: [Codec; 2]| {
+        files.push((extension, options.to_string(), codecs));
+    };
+    let make = |number: usize, extension: &str, options: &str, codecs: [Codec; 2]| {
         let input = "-y -f lavfi -i testsrc2=size=64x48:rate=10:duration=2 \
             -f lavfi -i sine=frequency=440:sample_rate=48000:duration=2";
-        let path = path(extension);
+        let path = path(number, extension);
         run("ffmpeg", &format!("{input} {options}"), &path);
-        compare(&format!("{extension} {options}"), &path, &codecs);
-        count += 1;
+        let name = format!("{extension} {options} ");
+        compare(&name, &path, &codecs);
+        check_copies(&name, &path, &codecs);
+        std::fs::remove_file(&path).unwrap();
     };
 
     // Layouts of the file.
@@ -218,6 +314,20 @@ fn matches_ffmpeg() {
         );
     }
 
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            scope.spawn(|| {
+                loop {
+                    let number = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((extension, options, codecs)) = files.get(number) else {
+                        break;
+                    };
+                    make(number, extension, options, *codecs);
+                }
+            });
+        }
+    });
     std::fs::remove_dir_all(&directory).unwrap();
-    println!("{count} files");
+    println!("{} files", files.len());
 }

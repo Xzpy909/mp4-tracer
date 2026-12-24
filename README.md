@@ -7,14 +7,15 @@
 
 # mp4-tracer
 
-Reads MP4 and MOV files, in safe Rust with no dependencies. It finds the video,
-sound and text tracks of a file and gives their contents to a decoder. It does
-not decode anything itself, and it does not write files.
+Reads and writes MP4 and MOV files, in safe Rust with no dependencies. It finds
+the video, sound and text tracks of a file and gives their contents to a decoder.
+It also makes new files from what an encoder returns, and copies tracks from one
+file to another. It does not decode or encode anything itself.
 
 It is written from the public specifications: the ISO base media file format
 (ISO/IEC 14496-12) and Apple's QuickTime File Format.
 
-## What works
+## Reading
 
 | | |
 |---|---|
@@ -33,7 +34,6 @@ Not supported: compressed headers and data in other files, both of which only
 very old MOV files have, and encrypted tracks. Of an edit list with several
 parts, only the first one has an effect on the times; `Track::edits` returns all.
 
-## Use
 
 ```rust
 use std::{fs::File, time::Duration};
@@ -68,6 +68,54 @@ To see what is in a file:
 cargo run --release --example info -- clip.mp4
 ```
 
+## Writing
+
+```rust
+use std::fs::File;
+use mp4_tracer::{Codec, Format, SampleDescription, SampleInfo, TrackSettings, Writer};
+
+let mut writer = Writer::new(File::create("new.mp4")?, Format::Mp4)?;
+// `avcc` is the contents of `avcC`, and there are 30 pictures per second.
+let description = SampleDescription::for_video(Codec::H264, &avcc, 1920, 1080);
+let video = writer.add_track(TrackSettings::new(30, description))?;
+
+for (time, picture) in (0..).zip(pictures) {
+    let info = SampleInfo { is_key: picture.is_key, ..SampleInfo::new(time, 1) };
+    writer.write_sample(video, info, &picture.data)?;
+}
+writer.finish()?;
+```
+
+To copy tracks from another file without encoding them again, also from MOV to
+MP4 or the other way:
+
+```rust
+let mut reader = Reader::open(File::open("clip.mov")?)?;
+let mut writer = Writer::new(File::create("new.mp4")?, Format::Mp4)?;
+writer.copy(&mut reader, &[0, 1])?;
+writer.finish()?;
+```
+
+The example `copy` does this for a whole file:
+
+```sh
+cargo run --release --example copy -- clip.mov new.mp4
+```
+
+| | |
+|---|---|
+| Both formats | H.264, HEVC, AV1, VP8, VP9, MPEG-1, MPEG-2, MPEG-4, H.263, JPEG, AAC, MP3, AC-3, E-AC-3, ALAC, uncompressed audio |
+| Only MP4 | Opus, Vorbis, FLAC, DTS |
+| Only MOV | ProRes, µ-law, A-law, uncompressed audio with 8 bits or unsigned |
+| Other codecs | Copying to a file of the same format |
+| Also | B-frames, late starts, rotation, language, pixel aspect, colors, files over 4 GiB |
+
+Copies keep the edit lists. They do not have titles and other metadata, and no
+links between tracks such as chapters. Encrypted tracks cannot be copied.
+
+The header comes at the end of the file, so a file without `finish` cannot be
+read. Fragmented files are not written.
+
 ## Plan
 
 1. **Reading** (done): tracks, samples, times and seeking, in MP4, MOV and
@@ -75,22 +123,24 @@ cargo run --release --example info -- clip.mp4
 2. **More from the file**: titles and other metadata, cover pictures, chapters,
    edit lists with several parts.
 3. **Speed**: opening long files faster and with less memory.
+4. **Writing** (done): new files from encoded samples, and copies of tracks.
 
 ## Tests
 
 `cargo test` needs nothing but Rust. The files in `tests/data` were made with
 `tests/data/generate.sh` from synthetic pictures and sound, and are compared with
 what FFmpeg reads from them. `tests/structure.rs` builds files by hand for what
-FFmpeg does not write.
+FFmpeg does not write, and `tests/write.rs` writes files and reads them again.
 
 Two larger tests run on request. One makes 80 files with FFmpeg, in many layouts
-and with many codecs, and compares every sample:
+and with many codecs, and compares every sample. Then it copies each to MP4 and
+MOV, and compares what FFmpeg decodes from the copies:
 
 ```sh
 cargo test --release --test ffmpeg_sweep -- --ignored
 ```
 
-The other reads damaged files with overflow checks on, and fails if any of them
+The other reads and copies damaged files with overflow checks on, and fails if any of them
 causes a panic:
 
 ```sh
