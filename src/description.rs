@@ -1,19 +1,31 @@
 //! `stsd`: how the samples of a track are coded.
 
 use crate::boxes::{Fields, boxes, find};
-use crate::{Error, FourCc, Result};
+use crate::{Error, Format, FourCc, Result};
 
 /// How samples are coded. Most tracks have one description for all of them.
 #[derive(Debug, Clone)]
 pub struct SampleDescription {
-    format: FourCc,
-    codec: Codec,
-    config: Option<Vec<u8>>,
-    media: Media,
+    pub(crate) format: FourCc,
+    pub(crate) codec: Codec,
+    pub(crate) config: Option<Vec<u8>>,
+    pub(crate) media: Media,
     /// The boxes after the fixed fields.
-    extensions: Vec<u8>,
+    pub(crate) extensions: Vec<u8>,
+    /// `None` if it does not come from a file, or was damaged.
+    pub(crate) stored: Option<Stored>,
     pub(crate) is_external: bool,
     pub(crate) units: Option<Units>,
+}
+
+/// A description as it is in a file.
+#[derive(Debug, Clone)]
+pub(crate) struct Stored {
+    pub format: Format,
+    /// Version of the `stsd` box. The meaning of the fields depends on it.
+    pub table_version: u8,
+    /// The contents of its box.
+    pub entry: Vec<u8>,
 }
 
 /// What a decoder is needed for.
@@ -79,7 +91,6 @@ pub struct AudioInfo {
 
 /// How uncompressed audio is stored. The channels are interleaved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct PcmFormat {
     /// Bits per sample of one channel.
     pub bits: u32,
@@ -93,7 +104,7 @@ pub struct PcmFormat {
 }
 
 #[derive(Debug, Clone)]
-enum Media {
+pub(crate) enum Media {
     Video(VideoInfo),
     Audio(AudioInfo),
     Other,
@@ -129,6 +140,7 @@ impl SampleDescription {
             config: None,
             media: Media::Other,
             extensions: Vec::new(),
+            stored: None,
             is_external: false,
             units: None,
         };
@@ -174,7 +186,7 @@ impl SampleDescription {
             find(extensions, &[kind]).or_else(|| find(extensions, &[b"wave", kind]))
         };
         let esds = extension(b"esds").and_then(|esds| ElementaryStream::parse(esds).ok());
-        let codec = codec(&format, esds.as_ref());
+        let codec = codec_of(&format, esds.as_ref());
         let config = match codec {
             Codec::H264 => extension(b"avcC"),
             Codec::Hevc => extension(b"hvcC"),
@@ -196,14 +208,32 @@ impl SampleDescription {
             config: config.map(|config| config.0.to_vec()),
             media,
             extensions: extensions.0.to_vec(),
+            stored: Some(Stored {
+                format: Format::Mp4,
+                table_version,
+                entry: whole.0.to_vec(),
+            }),
             is_external: external.get(reference.wrapping_sub(1)) == Some(&true),
             units,
         })
     }
 
+    /// The start of a file tells its format, not the description.
+    pub(crate) fn set_format_of_file(&mut self, format: Format) {
+        if let Some(stored) = &mut self.stored {
+            stored.format = format;
+        }
+    }
+
+    /// Takes the size of samples from the sample table, where it is more
+    /// reliable.
+    ///
     /// FFmpeg says that uncompressed audio with 24 bits in an MP4 file has 32.
-    /// The size of the samples tells what is true.
-    pub(crate) fn correct_bits(&mut self, sample_size: u32) {
+    pub(crate) fn correct_size(&mut self, sample_size: u32) {
+        let single = self.units.as_mut().filter(|units| units.frames == 1);
+        if let Some(units) = single.filter(|_| sample_size > 1) {
+            units.bytes = sample_size;
+        }
         let Media::Audio(audio) = &mut self.media else {
             return;
         };
@@ -211,6 +241,19 @@ impl SampleDescription {
             let bytes = sample_size.checked_div(audio.channels).unwrap_or(0);
             if matches!(bytes, 2..=4) && sample_size % audio.channels == 0 {
                 pcm.bits = bytes * 8;
+                let bits = pcm.bits as u8;
+                // For writing it to another file. The bits follow the type, the
+                // version and flags, and the byte order.
+                let correct = |data: &mut Vec<u8>| {
+                    let position = data.windows(4).position(|kind| kind == b"pcmC");
+                    if let Some(field) = position.and_then(|at| data.get_mut(at + 9)) {
+                        *field = bits;
+                    }
+                };
+                correct(&mut self.extensions);
+                if let Some(stored) = &mut self.stored {
+                    correct(&mut stored.entry);
+                }
             }
         }
     }
@@ -261,7 +304,7 @@ impl SampleDescription {
 }
 
 /// Which codec a sample description is for.
-fn codec(format: &[u8; 4], esds: Option<&ElementaryStream>) -> Codec {
+pub(crate) fn codec_of(format: &[u8; 4], esds: Option<&ElementaryStream>) -> Codec {
     match format {
         b"avc1" | b"avc2" | b"avc3" | b"avc4" | b"dva1" | b"dvav" => Codec::H264,
         b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => Codec::Hevc,
@@ -426,7 +469,7 @@ fn audio<'a>(
 }
 
 /// `esds`: the descriptors of ISO/IEC 14496-1.
-struct ElementaryStream<'a> {
+pub(crate) struct ElementaryStream<'a> {
     object_type: u8,
     config: Option<Fields<'a>>,
 }

@@ -3,11 +3,11 @@ use std::{fmt, io};
 /// Result alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Why a file or a part of it could not be read.
+/// Why a file or a part of it could not be read or written.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// Reading failed.
+    /// Reading or writing failed.
     Io(io::Error),
     /// It is not an MP4 or MOV file.
     UnknownFormat,
@@ -18,19 +18,23 @@ pub enum Error {
     UnexpectedEnd,
     /// The file is damaged. The text names the part concerned.
     Invalid(&'static str),
-    /// The file uses a feature that is not supported.
+    /// The file uses a feature that is not supported, or cannot store what it was
+    /// given.
     Unsupported(&'static str),
+    /// What was given to write makes no sense. The text tells why.
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(error) => write!(f, "reading failed: {error}"),
+            Error::Io(error) => write!(f, "reading or writing failed: {error}"),
             Error::UnknownFormat => f.write_str("not an MP4 or MOV file"),
             Error::NoMovie => f.write_str("the file has no `moov` box, so it is incomplete"),
             Error::UnexpectedEnd => f.write_str("unexpected end of the file"),
             Error::Invalid(what) => write!(f, "invalid file: {what}"),
             Error::Unsupported(what) => write!(f, "not supported: {what}"),
+            Error::InvalidInput(what) => write!(f, "cannot write this: {what}"),
         }
     }
 }

@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 
-use mp4_tracer::{Reader, Result};
+use mp4_tracer::{Format, Reader, Result, Writer};
 
 pub const CLIPS: [&str; 3] = ["clip.mp4", "clip-fragments.mp4", "clip-pcm.mov"];
 
@@ -15,6 +15,15 @@ pub fn clip(name: &str) -> Vec<u8> {
 
 pub fn open(data: &[u8]) -> Result<Reader<Cursor<&[u8]>>> {
     Reader::open(Cursor::new(data))
+}
+
+/// Copies all tracks to a new file.
+pub fn copy(data: &[u8], format: Format) -> Result<Vec<u8>> {
+    let mut reader = open(data)?;
+    let all: Vec<_> = (0..reader.tracks().len()).collect();
+    let mut writer = Writer::new(Cursor::new(Vec::new()), format)?;
+    assert_eq!(writer.copy(&mut reader, &all)?, all);
+    Ok(writer.finish()?.into_inner())
 }
 
 pub fn crc32(data: &[u8]) -> u32 {

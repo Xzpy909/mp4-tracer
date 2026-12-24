@@ -1,6 +1,6 @@
 //! `trak`: a track and the samples in it.
 
-use crate::boxes::{Fields, boxes, find, need};
+use crate::boxes::{Fields, boxes, find, need, put_box};
 use crate::description::{SampleDescription, Units};
 use crate::table::{SampleTable, add_table};
 use crate::{Error, FourCc, Result};
@@ -8,7 +8,7 @@ use crate::{Error, FourCc, Result};
 /// The most samples that a file may have, which is about three days of video
 /// with 60 pictures per second. This limits the memory that a damaged file can
 /// take up.
-const MAX_SAMPLES: u64 = 1 << 24;
+pub(crate) const MAX_SAMPLES: u64 = 1 << 24;
 
 /// About how many points in time go into a block of uncompressed audio.
 const BLOCK_FRAMES: u32 = 1024;
@@ -70,17 +70,31 @@ pub struct Track {
     id: u32,
     kind: TrackKind,
     is_enabled: bool,
+    pub(crate) appearance: Appearance,
     matrix: [i32; 9],
     language: Option<[u8; 3]>,
     timescale: u32,
     movie_timescale: u32,
     edits: Vec<Edit>,
     /// Added to the times in the file.
-    shift: i64,
-    descriptions: Vec<SampleDescription>,
+    pub(crate) shift: i64,
+    pub(crate) descriptions: Vec<SampleDescription>,
     samples: Vec<Sample>,
     /// Decoding time after the last sample, as in the file.
     pub(crate) end: i64,
+}
+
+/// What only matters for writing the track to another file.
+#[derive(Debug, Clone)]
+pub(crate) struct Appearance {
+    /// The type of the handler.
+    pub handler: [u8; 4],
+    /// The first box in `minf`, such as `vmhd`. Empty if there is none.
+    pub media_header: Vec<u8>,
+    /// Layer, alternate group and volume, as in `tkhd`.
+    pub placement: [u8; 6],
+    /// Width and height to show it with, with 16 bits after the point.
+    pub size: [u32; 2],
 }
 
 /// How many samples may still be added.
@@ -118,11 +132,14 @@ impl Track {
         let id = tkhd.u32()?;
         tkhd.u32()?;
         tkhd.time(version)?;
-        tkhd.take(16)?;
+        tkhd.take(8)?;
+        let placement = tkhd.array()?;
+        tkhd.take(2)?;
         let mut matrix = [0; 9];
         for value in &mut matrix {
             *value = tkhd.i32()?;
         }
+        let size = [tkhd.u32().unwrap_or(0), tkhd.u32().unwrap_or(0)];
 
         let mut mdhd = need(trak, &[b"mdia", b"mdhd"])?;
         let (version, _) = mdhd.version()?;
@@ -153,12 +170,24 @@ impl Track {
             Some(dref) => external_references(dref).unwrap_or_default(),
             None => Vec::new(),
         };
-        let table = need(trak, &[b"mdia", b"minf", b"stbl"])?;
+        let minf = need(trak, &[b"mdia", b"minf"])?;
+        let mut media_header = Vec::new();
+        let mut headers = boxes(minf.0);
+        if let Some((kind, contents)) = headers.find(|(kind, _)| is_media_header(kind)) {
+            put_box(&mut media_header, &kind, |out| out.extend(contents.0));
+        }
+        let table = need(minf, &[b"stbl"])?;
         let stsd = need(table, &[b"stsd"])?;
         let mut track = Track {
             id,
             kind,
             is_enabled: flags & 1 != 0,
+            appearance: Appearance {
+                handler,
+                media_header,
+                placement,
+                size,
+            },
             matrix,
             language,
             timescale,
@@ -173,7 +202,7 @@ impl Track {
         if let Ok(table) = SampleTable::new(table) {
             if let Some(size) = table.constant_size() {
                 for description in &mut track.descriptions {
-                    description.correct_bits(size);
+                    description.correct_size(size);
                 }
             }
             add_table(&mut track, table, budget);
@@ -358,6 +387,11 @@ impl Track {
             .or_else(|| keys().next())
             .map_or(0, |(index, _)| index)
     }
+}
+
+/// Whether a box in `minf` is the one that depends on the kind of track.
+fn is_media_header(kind: &[u8; 4]) -> bool {
+    matches!(kind, b"vmhd" | b"smhd" | b"gmhd" | b"nmhd" | b"sthd")
 }
 
 /// Reads an `elst` box.

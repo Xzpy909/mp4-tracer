@@ -3,7 +3,7 @@ name = "mp4-tracer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Reads MP4 and MOV files, in safe Rust with no dependencies"
+description = "Reads and writes MP4 and MOV files, in safe Rust with no dependencies"
 license = "MIT OR Apache-2.0"
 publish = false
 
