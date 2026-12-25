@@ -23,7 +23,8 @@ It is written from the public specifications: the ISO base media file format
 | Video | H.264, HEVC, AV1, VP8, VP9, MPEG-1, MPEG-2, MPEG-4, H.263, ProRes, JPEG |
 | Sound | AAC, MP3, AC-3, E-AC-3, DTS, Opus, Vorbis, FLAC, ALAC, uncompressed audio, µ-law, A-law |
 | Other codecs | Samples and the type in the file, without the decoder configuration |
-| Times | Presentation and decoding times, with the start of the track from its edit list |
+| Times | Presentation and decoding times |
+| Edit lists | Cuts, pauses, repeated parts and late starts, also when seeking |
 | Seeking | To the last key frame before a time |
 | Also | Size, pixel aspect, rotation, language |
 
@@ -31,9 +32,8 @@ Files that are damaged or cut short give what is still there. A recording that
 was interrupted before its header was written cannot be read.
 
 Not supported: compressed headers and data in other files, both of which only
-very old MOV files have, and encrypted tracks. Of an edit list with several
-parts, only the first one has an effect on the times; `Track::edits` returns all.
-
+very old MOV files have, and encrypted tracks. Parts of an edit list with another
+speed are played at the normal one.
 
 ```rust
 use std::{fs::File, time::Duration};
@@ -50,7 +50,8 @@ reader.select(&[video]);
 reader.seek(Duration::from_secs(10));
 while let Some(packet) = reader.next_packet()? {
     // `packet.data` is one picture as it is in the file, and
-    // `packet.sample.time` is when to show it.
+    // `packet.sample.time` is when to show it. If `packet.shown` is `None`, it
+    // is only there because others need it to be decoded.
 }
 ```
 
@@ -120,8 +121,8 @@ read. Fragmented files are not written.
 
 1. **Reading** (done): tracks, samples, times and seeking, in MP4, MOV and
    fragmented files.
-2. **More from the file**: titles and other metadata, cover pictures, chapters,
-   edit lists with several parts.
+2. **More from the file**: edit lists with several parts (done), titles and other
+   metadata, cover pictures, chapters.
 3. **Speed**: opening long files faster and with less memory.
 4. **Writing** (done): new files from encoded samples, and copies of tracks.
 
@@ -132,13 +133,15 @@ read. Fragmented files are not written.
 what FFmpeg reads from them. `tests/structure.rs` builds files by hand for what
 FFmpeg does not write, and `tests/write.rs` writes files and reads them again.
 
-Two larger tests run on request. One makes 80 files with FFmpeg, in many layouts
+Larger tests run on request. One makes 80 files with FFmpeg, in many layouts
 and with many codecs, and compares every sample. Then it copies each to MP4 and
 MOV, and compares what FFmpeg decodes from the copies:
 
 ```sh
 cargo test --release --test ffmpeg_sweep -- --ignored
 ```
+
+This also compares what is presented of files with several edits.
 
 The other reads and copies damaged files with overflow checks on, and fails if any of them
 causes a panic:

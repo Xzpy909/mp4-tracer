@@ -228,6 +228,85 @@ fn edits_move_a_track() {
     assert_eq!(with_edits(&[0, 30, 0x10000]).duration(), 270);
 }
 
+/// Goes through a file with one track of ten samples, each with a duration of
+/// 10, and with a key sample every four. `edits` are in the same units.
+/// Returns the first bytes, the times, and when they are shown.
+fn play(edits: &[i64], start: Option<u64>) -> Vec<(u8, i64, Option<std::ops::Range<i64>>)> {
+    let edits: Vec<_> = edits.chunks(2).map(|e| [e[0], e[1], 0x10000]).collect();
+    let build = |offset| {
+        let parts = Parts {
+            timescale: 1000,
+            edits: make(b"edts", &[&table(b"elst", 3, &edits.concat())]),
+            table: [
+                stsz(1, 10, &[]),
+                table(b"stco", 1, &[offset]),
+                table(b"stsc", 3, &[1, 10, 1]),
+                table(b"stts", 2, &[10, 10]),
+                table(b"stss", 1, &[1, 5, 9]),
+            ]
+            .concat(),
+            ..Parts::default()
+        };
+        let data = make(b"mdat", &[&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]);
+        file(&[&parts.build(1)], &data)
+    };
+    let length = build(0).len() as i64;
+    let data = build(length - 10);
+    let mut reader = open(&data).unwrap();
+    if let Some(start) = start {
+        reader.seek(std::time::Duration::from_millis(start));
+    }
+    let mut packets = Vec::new();
+    while let Some(packet) = reader.next_packet().unwrap() {
+        packets.push((packet.data[0], packet.sample.time, packet.shown));
+    }
+    packets
+}
+
+#[test]
+fn packets_follow_all_edits() {
+    let shown = |number, time: i64| (number, time, Some(time..time + 10));
+    // Leaves out samples 2 to 5. Sample 6 needs the ones from the key on.
+    let cut = [20, 0, 40, 60];
+    let second_part = [
+        (4, 0, None),
+        (5, 10, None),
+        shown(6, 20),
+        shown(7, 30),
+        shown(8, 40),
+        shown(9, 50),
+    ];
+    let expected = [&[shown(0, 0), shown(1, 10)][..], &second_part].concat();
+    assert_eq!(play(&cut, None), expected);
+    assert_eq!(play(&cut, Some(10)), play(&cut, None));
+    assert_eq!(play(&cut, Some(20)), second_part);
+    assert_eq!(play(&cut, Some(39)), second_part);
+    assert_eq!(play(&cut, Some(45)), second_part[4..]);
+    assert_eq!(play(&cut, Some(1000)), second_part[4..]);
+
+    // A pause.
+    let pause = [10, 0, 30, -1, 10, 40];
+    let expected = [shown(0, 0), shown(4, 40)];
+    assert_eq!(play(&pause, None), expected);
+    assert_eq!(play(&pause, Some(25)), expected[1..]);
+
+    // The same twice, and an end within a sample.
+    let expected = [
+        shown(0, 0),
+        (1, 10, Some(10..15)),
+        shown(0, 15),
+        (1, 25, Some(25..30)),
+    ];
+    assert_eq!(play(&[15, 0, 15, 0], None), expected);
+
+    // Another order.
+    assert_eq!(play(&[10, 80, 10, 40], None), [shown(8, 0), shown(4, 10)]);
+
+    // A part that is not in the file, and a start within a sample.
+    let expected = [(4, 5, None), (5, 15, Some(20..25)), shown(6, 25)];
+    assert_eq!(play(&[20, 500, 15, 55], None), expected);
+}
+
 #[test]
 fn uncompressed_audio_with_old_tables() {
     // Old files say that samples have one byte, although these have four.

@@ -1,10 +1,11 @@
 use std::io::{Read, Seek};
+use std::ops::Range;
 use std::time::Duration;
 
 use crate::boxes::{Fields, find};
 use crate::fragment::{Defaults, add_fragment};
 use crate::source::Source;
-use crate::track::Budget;
+use crate::track::{Budget, Position};
 use crate::{Error, Format, Result, Sample, Track};
 
 /// An open MP4 or MOV file.
@@ -15,9 +16,9 @@ pub struct Reader<R> {
     source: Source<R>,
     format: Format,
     tracks: Vec<Track>,
-    /// For each track, the index of its next sample for `next_packet`, or
-    /// `None` if it is not selected.
-    pub(crate) positions: Vec<Option<usize>>,
+    /// For each track, where `next_packet` goes on, or `None` if it is not
+    /// selected.
+    positions: Vec<Option<Position>>,
 }
 
 /// A sample together with its data.
@@ -28,6 +29,13 @@ pub struct Packet {
     pub track: usize,
     /// When to present it, and more.
     pub sample: Sample,
+    /// The time during which to present it, in units of the track.
+    ///
+    /// This is `None` if it only has to be decoded because others need it. Do
+    /// not show or play what the decoder returns for it. Where the edits of the
+    /// track cut through a packet of sound, only a part of the time from
+    /// `sample.time` on is in here.
+    pub shown: Option<Range<i64>>,
     /// What to give to the decoder, just as it is in the file. For H.264 and
     /// HEVC these are NAL units, each after its length.
     pub data: Vec<u8>,
@@ -95,10 +103,14 @@ impl<R: Read + Seek> Reader<R> {
         for description in tracks.iter_mut().flat_map(|track| &mut track.descriptions) {
             description.set_format_of_file(format);
         }
+        for track in &mut tracks {
+            track.complete(!defaults.is_empty());
+        }
+        let positions = tracks.iter().map(|track| Some(track.first_position()));
         Ok(Reader {
             source,
             format,
-            positions: vec![Some(0); tracks.len()],
+            positions: positions.collect(),
             tracks,
         })
     }
@@ -149,31 +161,40 @@ impl<R: Read + Seek> Reader<R> {
     /// Chooses the tracks for [`Reader::next_packet`], and starts again from
     /// their beginning. Without this, it goes through all of them.
     pub fn select(&mut self, tracks: &[usize]) {
-        for (index, position) in self.positions.iter_mut().enumerate() {
-            *position = tracks.contains(&index).then_some(0);
+        let all = self.tracks.iter().zip(&mut self.positions);
+        for (index, (track, position)) in all.enumerate() {
+            let is_selected = tracks.contains(&index);
+            *position = is_selected.then(|| track.first_position());
         }
     }
 
     /// Reads the next sample of the selected tracks, or `None` at the end. Each
     /// track is in decoding order, and all advance together.
     ///
+    /// This follows the [edits](Track::edits) of the tracks: it leaves out what
+    /// they do not present, and returns samples again that they repeat. Each part
+    /// starts with a key sample, which is often earlier than what it presents,
+    /// see [`Packet::shown`]. There the times go back.
+    ///
     /// After an error it is worth trying again, unless it is [`Error::Io`]: the
     /// damaged sample is skipped.
     pub fn next_packet(&mut self) -> Result<Option<Packet>> {
-        let next = self.tracks.iter().zip(&self.positions).enumerate();
-        let next = next.filter_map(|(index, (track, &position))| {
-            let sample = track.sample(position?)?;
-            Some((track.nanoseconds(sample.decode_time), index, sample))
+        let next = self.tracks.iter().zip(&mut self.positions).enumerate();
+        let next = next.filter_map(|(index, (track, position))| {
+            let presented = track.presented(position.as_mut()?)?;
+            Some((track.nanoseconds(presented.due), index, presented))
         });
-        let Some((_, track, sample)) = next.min_by_key(|&(time, index, _)| (time, index)) else {
+        let Some((_, track, next)) = next.min_by_key(|&(time, index, _)| (time, index)) else {
             return Ok(None);
         };
-        let index = self.positions[track].unwrap_or(0);
-        self.positions[track] = Some(index + 1);
-        let data = self.read_sample(track, index)?;
+        if let Some(position) = &mut self.positions[track] {
+            position.index += 1;
+        }
+        let data = self.read_sample(track, next.index)?;
         Ok(Some(Packet {
             track,
-            sample,
+            sample: next.sample,
+            shown: next.shown,
             data,
         }))
     }
@@ -187,7 +208,7 @@ impl<R: Read + Seek> Reader<R> {
         for (track, position) in self.tracks.iter().zip(&mut self.positions) {
             if let Some(position) = position {
                 let time = time.as_nanos() * u128::from(track.timescale()) / 1_000_000_000;
-                *position = track.key_sample_at(i64::try_from(time).unwrap_or(i64::MAX));
+                *position = track.position_at(i64::try_from(time).unwrap_or(i64::MAX));
             }
         }
     }

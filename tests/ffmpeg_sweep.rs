@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::{copy, crc32, open};
+use common::{copy, crc32, open, replace_edits};
 use mp4_tracer::{Codec, Error, Format, Track};
 
 const X264: &str = "-c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p";
@@ -139,6 +139,87 @@ fn is_impossible(codec: Codec, format: Format) -> bool {
         Format::Mp4 => matches!(codec, ProRes | MuLaw | ALaw | Other),
         Format::Mov => matches!(codec, Opus | Flac),
     }
+}
+
+/// Compares what is presented of files with several edits.
+#[test]
+#[ignore = "needs FFmpeg"]
+fn edits_match_ffmpeg() {
+    let name = format!("mp4-tracer-edits-{}.mp4", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let options = "-y -f lavfi -i testsrc2=size=64x48:rate=25:duration=10 \
+        -f lavfi -i sine=frequency=440:sample_rate=48000:duration=10 \
+        -c:v libx264 -g 25 -bf 2 -pix_fmt yuv420p -c:a aac -video_track_timescale 12800";
+    run("ffmpeg", options, &path);
+    let original = std::fs::read(&path).unwrap();
+    // Durations in milliseconds. The first picture is at 1024 of 12800 units per
+    // second, the first sound at 1024 of 48000.
+    let video: fn(i32) -> i32 = |millis| 1024 + millis * 64 / 5;
+    let sound: fn(i32) -> i32 = |millis| 1024 + millis * 48;
+    for (name, edits) in [
+        ("cut", [(3000, 0), (4000, 6000)]),
+        ("cut between key frames", [(3000, 0), (4000, 5480)]),
+        ("repeated", [(2000, 0), (2000, 0)]),
+        ("other order", [(2000, 5000), (2000, 480)]),
+    ] {
+        let edits =
+            [video, sound].map(|convert| edits.map(|(duration, start)| (duration, convert(start))));
+        let mut with_pause = edits[0].to_vec();
+        with_pause.insert(1, (1000, -1));
+        for (name, video) in [
+            (name.to_string(), edits[0].to_vec()),
+            (format!("{name}, with a pause"), with_pause),
+        ] {
+            let data = replace_edits(&original, &[&video, &edits[1]]);
+            std::fs::write(&path, &data).unwrap();
+            let arguments = "-select_streams v -show_data_hash crc32 -of csv=p=0 \
+                -show_entries packet=pts,flags,data_hash";
+            let output = String::from_utf8(run("ffprobe", arguments, &path)).unwrap();
+            let theirs = output.lines().filter(|line| !line.contains('D'));
+            let theirs = theirs.map(|line| {
+                let mut fields = line.split(',');
+                let time: i64 = fields.next().unwrap().parse().unwrap();
+                (time, fields.nth(1).unwrap().replace("CRC32:", ""))
+            });
+            let theirs: Vec<_> = theirs.collect();
+
+            let mut reader = open(&data).unwrap();
+            let mut ours = Vec::new();
+            let mut sound = Vec::new();
+            while let Some(packet) = reader.next_packet().unwrap() {
+                match packet.shown {
+                    Some(shown) if packet.track == 0 => {
+                        assert_eq!(shown.start, packet.sample.time, "{name}");
+                        ours.push((shown.start, format!("{:08x}", crc32(&packet.data))));
+                    }
+                    Some(shown) => sound.push(shown),
+                    None => {}
+                }
+            }
+            // After a part that starts between key frames, FFmpeg leaves a hole of
+            // two pictures and then goes on for longer than the edit says.
+            let starts_between = edits[1][1].1 % 48000 != 1024;
+            let part_start =
+                12800 * i64::from(video.iter().rev().skip(1).map(|e| e.0).sum::<u32>()) / 1000;
+            let theirs: Vec<_> = theirs
+                .into_iter()
+                .map(|(time, hash)| match starts_between && time >= part_start {
+                    true => (time - 1024, hash),
+                    false => (time, hash),
+                })
+                .collect();
+            assert!(ours == theirs, "{name}: {ours:?}, not {theirs:?}");
+            // There is sound all the time.
+            assert_eq!(sound[0].start, 0, "{name}");
+            assert!(
+                sound.windows(2).all(|two| two[0].end == two[1].start),
+                "{name}"
+            );
+            let end = u64::from(edits[1][0].0 + edits[1][1].0) * 48;
+            assert_eq!(sound.last().unwrap().end as u64, end, "{name}");
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
 }
 
 fn check_copies(name: &str, path: &Path, codecs: &[Codec]) {

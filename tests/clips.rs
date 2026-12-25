@@ -6,7 +6,7 @@ mod common;
 use std::fmt::Write;
 use std::time::Duration;
 
-use common::{CLIPS, Random, clip, crc32, open, read_all};
+use common::{CLIPS, Random, clip, clip_with_edits, crc32, open, read_all};
 use mp4_tracer::{Codec, TrackKind, is_mp4};
 
 #[test]
@@ -144,8 +144,9 @@ fn files_that_end_early_give_what_they_have() {
 #[test]
 fn damaged_files_do_not_panic() {
     let mut random = Random(1);
-    for name in CLIPS {
-        let data = clip(name);
+    let mut clips = CLIPS.map(clip).to_vec();
+    clips.push(clip_with_edits());
+    for data in clips {
         for _ in 0..1000 {
             let mut data = data.clone();
             random.damage(&mut data);

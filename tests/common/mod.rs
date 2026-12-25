@@ -26,6 +26,57 @@ pub fn copy(data: &[u8], format: Format) -> Result<Vec<u8>> {
     Ok(writer.finish()?.into_inner())
 }
 
+/// Replaces the edit lists of a file that has its header at the end.
+pub fn replace_edits(data: &[u8], edits: &[&[(u32, i32)]]) -> Vec<u8> {
+    fn make(kind: &[u8], contents: &[u8]) -> Vec<u8> {
+        let size = contents.len() as u32 + 8;
+        [&size.to_be_bytes(), kind, contents].concat()
+    }
+    /// Replaces each box in some contents.
+    fn map(mut data: &[u8], mut change: impl FnMut(&[u8], &[u8]) -> Vec<u8>) -> Vec<u8> {
+        let mut out = Vec::new();
+        while !data.is_empty() {
+            let size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+            out.extend(change(&data[4..8], &data[8..size]));
+            data = &data[size..];
+        }
+        out
+    }
+    let mut edits = edits.iter();
+    let mut change_track = |trak: &[u8]| {
+        let edits = edits.next().unwrap();
+        let mut elst = [0, edits.len() as u32].map(u32::to_be_bytes).concat();
+        for (duration, start) in *edits {
+            elst.extend(duration.to_be_bytes());
+            elst.extend(start.to_be_bytes());
+            elst.extend(0x1_0000u32.to_be_bytes());
+        }
+        let edts = make(b"edts", &make(b"elst", &elst));
+        map(trak, |kind, contents| match kind {
+            b"edts" => edts.clone(),
+            _ => make(kind, contents),
+        })
+    };
+    map(data, |kind, contents| match kind {
+        b"moov" => {
+            let moov = map(contents, |kind, contents| match kind {
+                b"trak" => make(kind, &change_track(contents)),
+                _ => make(kind, contents),
+            });
+            make(kind, &moov)
+        }
+        _ => make(kind, contents),
+    })
+}
+
+/// A clip with several edits: a part from the middle, a pause, and then all from
+/// the start.
+pub fn clip_with_edits() -> Vec<u8> {
+    let video = [(300, 9000), (100, -1), (1000, 1024)];
+    let sound = [(300, 9000), (1100, 1024)];
+    replace_edits(&clip("clip.mp4"), &[&video, &sound])
+}
+
 pub fn crc32(data: &[u8]) -> u32 {
     let step = |crc: u32, _| crc >> 1 ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 };
     !data
@@ -48,8 +99,13 @@ pub fn read_all(data: &[u8]) -> usize {
         track.key_sample_at(track.duration() as i64 / 2);
     }
     let mut count = 0;
-    for _ in 0..total {
-        count += usize::from(matches!(reader.next_packet(), Ok(Some(_))));
+    // Edits can repeat samples, but these files have few of them.
+    for _ in 0..=20 * total {
+        match reader.next_packet() {
+            Ok(Some(_)) => count += 1,
+            Ok(None) => break,
+            Err(_) => {}
+        }
     }
     assert!(matches!(reader.next_packet(), Ok(None)));
     reader.seek(reader.duration() / 2);
