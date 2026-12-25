@@ -11,7 +11,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{CLIPS, Random, clip, clip_with_edits, copy, open, read_all};
+use common::{Random, clips_to_damage, copy, open, read_all};
 use mp4_tracer::Format;
 
 #[test]
@@ -20,8 +20,7 @@ fn damaged_files() {
     let seconds = std::env::var("MP4_TRACER_FUZZ_SECONDS").ok();
     let seconds = seconds.and_then(|s| s.parse().ok()).unwrap_or(60);
     let start = Instant::now();
-    let mut clips = CLIPS.map(clip).to_vec();
-    clips.push(clip_with_edits());
+    let clips = clips_to_damage();
     let mut longest = Duration::ZERO;
     let mut seed = 0;
     while start.elapsed() < Duration::from_secs(seconds) {

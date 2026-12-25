@@ -7,7 +7,7 @@
 use std::error::Error;
 use std::fs::File;
 
-use mp4_tracer::Reader;
+use mp4_tracer::{Reader, TagValue};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut arguments: Vec<_> = std::env::args_os().skip(1).collect();
@@ -18,8 +18,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("usage: info [--samples] <file>".into());
     };
 
-    let reader = Reader::open(File::open(path)?)?;
+    let mut reader = Reader::open(File::open(path)?)?;
     println!("{:.3} s", reader.duration().as_secs_f64());
+    for tag in reader.metadata().tags() {
+        match &tag.value {
+            TagValue::Text(text) => println!("{:?} ({}): {text}", tag.kind, tag.name),
+            TagValue::Picture(picture) => {
+                let (format, size) = (picture.format, picture.data.len());
+                println!("{:?} ({}): {format:?}, {size} bytes", tag.kind, tag.name);
+            }
+            value => println!("{:?} ({}): {value:?}", tag.kind, tag.name),
+        }
+    }
+    for chapter in reader.chapters()? {
+        println!(
+            "chapter at {:.3} s: {}",
+            chapter.start.as_secs_f64(),
+            chapter.title
+        );
+    }
     for (index, track) in reader.tracks().iter().enumerate() {
         println!(
             "track {index}: {:?}, language {}, {} samples, {} keys, {:.3} s, rotation {}, enabled {}",

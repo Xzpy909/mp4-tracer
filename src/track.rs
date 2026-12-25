@@ -6,6 +6,7 @@ use crate::boxes::{Fields, boxes, find, need, put_box};
 use crate::description::{SampleDescription, Units};
 use crate::samples::Samples;
 use crate::table::{SampleTable, add_table};
+use crate::text::decode;
 use crate::{Error, FourCc, Result};
 
 /// The most samples that a file may have, which is about three days of video
@@ -78,6 +79,11 @@ pub struct Track {
     id: u32,
     kind: TrackKind,
     is_enabled: bool,
+    name: Option<String>,
+    /// Tracks with chapters for this one.
+    pub(crate) chapter_ids: Vec<u32>,
+    /// Whether others have this one in that list.
+    pub(crate) is_chapters: bool,
     pub(crate) appearance: Appearance,
     matrix: [i32; 9],
     language: Option<[u8; 3]>,
@@ -225,6 +231,14 @@ impl Track {
             Some(elst) => edits(elst).unwrap_or_default(),
             None => Vec::new(),
         };
+        let name = find(trak, &[b"udta", b"name"]).map(|name| decode(name.0));
+        let name = name.filter(|name| !name.is_empty());
+        let mut chapter_ids = Vec::new();
+        if let Some(mut chap) = find(trak, &[b"tref", b"chap"]) {
+            while let Some(id) = chap.u32().ok().filter(|_| chapter_ids.len() < 16) {
+                chapter_ids.push(id);
+            }
+        }
         let external = match find(trak, &[b"mdia", b"minf", b"dinf", b"dref"]) {
             Some(dref) => external_references(dref).unwrap_or_default(),
             None => Vec::new(),
@@ -241,6 +255,9 @@ impl Track {
             id,
             kind,
             is_enabled: flags & 1 != 0,
+            name,
+            chapter_ids,
+            is_chapters: false,
             appearance: Appearance {
                 handler,
                 media_header,
@@ -516,6 +533,19 @@ impl Track {
     /// Whether the track is meant to be used unless someone chooses another.
     pub fn is_enabled(&self) -> bool {
         self.is_enabled
+    }
+
+    /// Its name, for example to tell a commentary from the usual sound. Most
+    /// tracks have none.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// Whether it only has the names or pictures of chapters, and is not to be
+    /// shown along with the others. [`Reader::chapters`](crate::Reader::chapters)
+    /// reads the names.
+    pub fn is_chapters(&self) -> bool {
+        self.is_chapters
     }
 
     /// The language as three letters (ISO 639-2), for example `eng`.
