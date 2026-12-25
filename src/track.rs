@@ -1,5 +1,7 @@
 //! `trak`: a track and the samples in it.
 
+use std::ops::Range;
+
 use crate::boxes::{Fields, boxes, find, need, put_box};
 use crate::description::{SampleDescription, Units};
 use crate::table::{SampleTable, add_table};
@@ -12,6 +14,11 @@ pub(crate) const MAX_SAMPLES: u64 = 1 << 24;
 
 /// About how many points in time go into a block of uncompressed audio.
 const BLOCK_FRAMES: u32 = 1024;
+
+/// How long before a part of a compressed sound track to start decoding, as a
+/// fraction of a second. The first packets do not give the right sound yet. Opus
+/// needs the most of the common codecs, with 80 ms.
+const PREROLL: i64 = 10;
 
 /// A picture, a packet of audio, or whatever else a track is made of.
 ///
@@ -82,6 +89,54 @@ pub struct Track {
     samples: Vec<Sample>,
     /// Decoding time after the last sample, as in the file.
     pub(crate) end: i64,
+    /// What to present, in this order. There is always at least one.
+    parts: Vec<Part>,
+    /// Whether the last part goes on up to the end.
+    pub(crate) is_open: bool,
+    /// Presentation time after all samples.
+    media_end: i64,
+    /// The smallest time from decoding to presentation.
+    min_time_offset: i64,
+}
+
+/// A part of a track to present, from one of its edits.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    /// When to present it, up to `end`. `i64::MIN` presents all samples.
+    start: i64,
+    end: i64,
+    /// What to add to the times of samples.
+    offset: i64,
+}
+
+impl Part {
+    /// When a sample is presented, or `None` if it is only there for others.
+    /// `sample` already has its time in this part.
+    fn shown(&self, sample: &Sample) -> Option<Range<i64>> {
+        let end = sample.time.saturating_add(sample.duration.into());
+        let is_before = sample.time < self.start && end <= self.start;
+        let is_shown = !is_before && sample.time < self.end;
+        is_shown.then(|| sample.time.max(self.start)..end.min(self.end))
+    }
+}
+
+/// A place in what a track presents.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Position {
+    part: usize,
+    /// Index of the next sample.
+    pub index: usize,
+    /// Index after the last sample that the part needs.
+    end: usize,
+}
+
+/// A sample with its time in the part that it is for.
+pub(crate) struct Presented {
+    pub index: usize,
+    pub sample: Sample,
+    pub shown: Option<Range<i64>>,
+    /// When it is due, to put samples of several tracks in order.
+    pub due: i64,
 }
 
 /// What only matters for writing the track to another file.
@@ -197,6 +252,10 @@ impl Track {
             descriptions: SampleDescription::parse_all(stsd, &handler, &external)?,
             samples: Vec::new(),
             end: 0,
+            parts: Vec::new(),
+            is_open: true,
+            media_end: 0,
+            min_time_offset: 0,
         };
         // It is empty in fragmented files, and sometimes parts are missing.
         if let Ok(table) = SampleTable::new(table) {
@@ -208,6 +267,161 @@ impl Track {
             add_table(&mut track, table, budget);
         }
         Ok(track)
+    }
+
+    /// Finds out what to present, after all samples were added.
+    pub(crate) fn complete(&mut self, is_fragmented: bool) {
+        let end = |sample: &Sample| sample.time.saturating_add(sample.duration.into());
+        self.media_end = self.samples.iter().map(end).max().unwrap_or(0);
+        let offset = |sample: &Sample| sample.time.saturating_sub(sample.decode_time);
+        self.min_time_offset = self.samples.iter().map(offset).min().unwrap_or(0);
+        // Fragments come after what the header knows of.
+        let last = self.edits.last();
+        self.is_open = is_fragmented || last.is_none_or(|edit| edit.duration == 0);
+
+        // The others cannot be searched for the start of a part.
+        if self.samples.is_sorted_by_key(|sample| sample.decode_time) {
+            self.parts = self.find_parts();
+        }
+        if self.parts.is_empty() {
+            // All of them, but not what the first edit leaves out at the start.
+            let start = self.edits.iter().find_map(|edit| edit.start);
+            let start = start.map(|start| (start as i64).saturating_add(self.shift));
+            self.parts.push(Part {
+                start: start.unwrap_or(i64::MIN),
+                end: i64::MAX,
+                offset: 0,
+            });
+        }
+    }
+
+    fn find_parts(&self) -> Vec<Part> {
+        let mut parts = Vec::new();
+        // In units of the movie.
+        let mut time = 0u64;
+        for (index, edit) in self.edits.iter().enumerate() {
+            let is_last = index + 1 == self.edits.len();
+            let start = self.movie_time(time, false);
+            time = time.saturating_add(edit.duration);
+            let end = match is_last {
+                true if self.is_open => i64::MAX,
+                // Up, so that the end does not get lost.
+                _ => self.movie_time(time, is_last),
+            };
+            let Some(media_start) = edit.start else {
+                continue;
+            };
+            let media_start = (media_start as i64).saturating_add(self.shift);
+            if start < end && media_start < self.media_end {
+                parts.push(Part {
+                    start,
+                    end,
+                    offset: start.saturating_sub(media_start),
+                });
+            }
+        }
+        parts
+    }
+
+    /// Converts a time from units of the movie.
+    fn movie_time(&self, time: u64, rounds_up: bool) -> i64 {
+        let scale = u128::from(self.movie_timescale);
+        let time = u128::from(time) * u128::from(self.timescale);
+        let time = match rounds_up {
+            true => time.checked_add(scale.saturating_sub(1)),
+            false => Some(time),
+        };
+        let time = time.and_then(|time| time.checked_div(scale));
+        i64::try_from(time.unwrap_or(0)).unwrap_or(i64::MAX)
+    }
+
+    /// Where to start.
+    pub(crate) fn first_position(&self) -> Position {
+        self.position_in(0, i64::MIN)
+    }
+
+    /// Where to go on for a time.
+    pub(crate) fn position_at(&self, time: i64) -> Position {
+        let next = self.parts.partition_point(|part| part.start <= time);
+        let mut index = next.saturating_sub(1);
+        // Nothing is presented until the next one.
+        if next < self.parts.len() && time >= self.parts[index].end {
+            index = next;
+        }
+        self.position_in(index, time)
+    }
+
+    /// The start of a part, or where to go on for a later time in it.
+    fn position_in(&self, index: usize, time: i64) -> Position {
+        /// How many samples to look at for the last one that is presented. Only
+        /// strange files have so many B-frames in a row.
+        const MAX_REORDERED: usize = 32;
+
+        let part = self.parts[index];
+        let mut position = Position {
+            part: index,
+            index: 0,
+            end: self.samples.len(),
+        };
+        if part.end < i64::MAX {
+            let end = part.end.saturating_sub(part.offset);
+            let limit = end.saturating_sub(self.min_time_offset);
+            let samples = &self.samples;
+            position.end = samples.partition_point(|sample| sample.decode_time < limit);
+            let last = samples[..position.end].iter().rev().take(MAX_REORDERED);
+            position.end -= last.take_while(|sample| sample.time >= end).count();
+        }
+        let is_whole = self.parts.len() == 1 && part.end == i64::MAX;
+        if time > part.start {
+            let time = time.min(part.end.saturating_sub(1));
+            let time = time.saturating_sub(part.offset);
+            position.index = match is_whole {
+                true => self.key_sample_at(time),
+                false => self.key_sample_before(time),
+            };
+        } else if part.start > i64::MIN {
+            let start = part.start.saturating_sub(part.offset);
+            let is_compressed = self.descriptions.iter().all(|d| d.units.is_none());
+            let preroll = match self.kind {
+                TrackKind::Audio if is_compressed => i64::from(self.timescale) / PREROLL,
+                _ => 0,
+            };
+            position.index = self.key_sample_before(start.saturating_sub(preroll));
+        }
+        position
+    }
+
+    /// Like [`Track::key_sample_at`], but does not go through all samples, and
+    /// returns 0 if there is none.
+    fn key_sample_before(&self, time: i64) -> usize {
+        let limit = time.saturating_sub(self.min_time_offset);
+        let samples = &self.samples;
+        let end = samples.partition_point(|sample| sample.decode_time <= limit);
+        let is_wanted = |sample: &Sample| sample.is_key && sample.time <= time;
+        samples[..end].iter().rposition(is_wanted).unwrap_or(0)
+    }
+
+    /// The sample at a position. This goes on to the next part if necessary.
+    pub(crate) fn presented(&self, position: &mut Position) -> Option<Presented> {
+        while position.index >= position.end {
+            if position.part + 1 >= self.parts.len() {
+                return None;
+            }
+            *position = self.position_in(position.part + 1, i64::MIN);
+        }
+        let part = self.parts[position.part];
+        let mut sample = self.samples[position.index];
+        sample.time = sample.time.saturating_add(part.offset);
+        sample.decode_time = sample.decode_time.saturating_add(part.offset);
+        Some(Presented {
+            index: position.index,
+            sample,
+            shown: part.shown(&sample),
+            due: match position.part {
+                0 => sample.decode_time,
+                _ => sample.decode_time.max(part.start),
+            },
+        })
     }
 
     /// The units that a run of samples is made of, if it is uncompressed audio.
@@ -325,24 +539,25 @@ impl Track {
     /// Which parts of the track to present. Mostly there are none, or one that
     /// leaves out something at the start.
     ///
-    /// The times of samples take into account where the first edit puts them.
-    /// Further edits have no effect on them.
+    /// [`Reader::next_packet`](crate::Reader::next_packet) follows all of them.
+    /// The times of [samples](Track::samples) only take into account where the
+    /// first one puts them.
+    ///
+    /// Speeds other than the normal one have no effect.
     pub fn edits(&self) -> &[Edit] {
         &self.edits
     }
 
     /// When the track ends, in units of the track.
     pub fn duration(&self) -> u64 {
+        if self.is_open || self.movie_timescale == 0 {
+            let offset = self.parts.last().map_or(0, |part| part.offset);
+            return u64::try_from(self.media_end.saturating_add(offset)).unwrap_or(0);
+        }
         let edits = self.edits.iter();
         let edits = edits.fold(0u64, |sum, edit| sum.saturating_add(edit.duration));
-        let last_is_open = self.edits.last().is_none_or(|edit| edit.duration == 0);
-        if !last_is_open && self.movie_timescale > 0 {
-            let duration = u128::from(edits) * u128::from(self.timescale);
-            return u64::try_from(duration / u128::from(self.movie_timescale)).unwrap_or(u64::MAX);
-        }
-        let end = |sample: &Sample| sample.time.saturating_add(sample.duration.into());
-        let end = self.samples.iter().map(end).max().unwrap_or(0);
-        u64::try_from(end).unwrap_or(0)
+        let duration = u128::from(edits) * u128::from(self.timescale);
+        u64::try_from(duration / u128::from(self.movie_timescale)).unwrap_or(u64::MAX)
     }
 
     /// Converts a time of this track to nanoseconds.
@@ -370,7 +585,8 @@ impl Track {
         self.samples.get(index).copied()
     }
 
-    /// All samples in decoding order.
+    /// All samples in decoding order, as they are in the file. This has each of
+    /// them once, also if [edits](Track::edits) repeat or leave out some.
     pub fn samples(&self) -> impl ExactSizeIterator<Item = Sample> + DoubleEndedIterator {
         self.samples.iter().copied()
     }

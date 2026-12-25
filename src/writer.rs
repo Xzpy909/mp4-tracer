@@ -405,16 +405,20 @@ impl<W: Write + Seek> Writer<W> {
                 return Err(error);
             }
         }
-        let positions = reader.positions.clone();
-        reader.select(tracks);
-        let result = self.copy_samples(reader, tracks, count);
-        reader.positions = positions;
-        result?;
+        self.copy_samples(reader, tracks, count)?;
         for (writer, &index) in self.tracks[count..].iter_mut().zip(tracks) {
             let track = &reader.tracks()[index];
             if !track.edits().is_empty() && track.movie_timescale() > 0 {
+                let mut edits = track.edits().to_vec();
+                if let Some(last) = edits
+                    .last_mut()
+                    .filter(|edit| track.is_open && edit.start.is_some())
+                {
+                    // Fragments may come after what it was made for.
+                    last.duration = 0;
+                }
                 writer.edits = Some(CopiedEdits {
-                    edits: track.edits().to_vec(),
+                    edits,
                     movie_timescale: track.movie_timescale(),
                     shift: track.shift,
                 });
@@ -430,18 +434,29 @@ impl<W: Write + Seek> Writer<W> {
         tracks: &[usize],
         first: usize,
     ) -> Result<()> {
-        while let Some(packet) = reader.next_packet()? {
-            let targets = tracks.iter().enumerate();
-            for (index, _) in targets.filter(|(_, track)| **track == packet.track) {
-                let mut info = SampleInfo::from(packet.sample);
-                // Damaged files may go back, which is of no use to a decoder.
-                if let Some(last) = &self.tracks[first + index].last {
-                    info.decode_time = info.decode_time.max(last.decode_time);
-                }
-                self.write_sample(first + index, info, &packet.data)?;
+        // Not what the edits make of them, because the copy has the edits too.
+        let mut positions = vec![0; tracks.len()];
+        let mut data = Vec::new();
+        loop {
+            let next = tracks.iter().zip(&positions).enumerate();
+            let next = next.filter_map(|(index, (&track, &position))| {
+                let track = &reader.tracks()[track];
+                let sample = track.sample(position)?;
+                Some((track.nanoseconds(sample.decode_time), index, sample))
+            });
+            let Some((_, index, sample)) = next.min_by_key(|&(time, index, _)| (time, index))
+            else {
+                return Ok(());
+            };
+            reader.read_sample_to(tracks[index], positions[index], &mut data)?;
+            positions[index] += 1;
+            let mut info = SampleInfo::from(sample);
+            // Damaged files may go back, which is of no use to a decoder.
+            if let Some(last) = &self.tracks[first + index].last {
+                info.decode_time = info.decode_time.max(last.decode_time);
             }
+            self.write_sample(first + index, info, &data)?;
         }
-        Ok(())
     }
 
     /// Completes the file and returns what it was written to.
