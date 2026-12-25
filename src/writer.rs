@@ -427,6 +427,7 @@ impl<W: Write + Seek> Writer<W> {
         reader: &mut Reader<R>,
         tracks: &[usize],
     ) -> Result<Vec<Option<usize>>> {
+        reader.read_all_fragments()?;
         let all = tracks.iter().map(|&index| reader.tracks().get(index));
         let all: Option<Vec<&Track>> = all.collect();
         let all = all.ok_or(Error::InvalidInput("there is no such track"))?;
