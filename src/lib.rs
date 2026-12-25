@@ -39,6 +39,7 @@ mod error;
 mod fragment;
 mod movie;
 mod reader;
+mod samples;
 mod source;
 mod table;
 mod track;
