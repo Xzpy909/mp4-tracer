@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::boxes::{Fields, find};
 use crate::chapters::parse_chpl;
 use crate::fragment::{Defaults, add_fragment};
+use crate::index::{Goal, Index};
 use crate::source::Source;
 use crate::track::{Budget, Position};
 use crate::{Error, Format, Metadata, Result, Sample, Track};
@@ -16,13 +17,15 @@ use crate::{Error, Format, Metadata, Result, Sample, Track};
 pub struct Reader<R> {
     pub(crate) source: Source<R>,
     format: Format,
-    tracks: Vec<Track>,
+    pub(crate) tracks: Vec<Track>,
     metadata: Metadata,
     /// Start and title of the chapters in a `chpl` box.
     pub(crate) short_chapters: Vec<(Duration, String)>,
     /// For each track, where `next_packet` goes on, or `None` if it is not
     /// selected.
-    positions: Vec<Option<Position>>,
+    pub(crate) positions: Vec<Option<Position>>,
+    /// Where the fragments are, unless `tracks` already has all of them.
+    pub(crate) index: Option<Index>,
 }
 
 /// A sample together with its data.
@@ -62,6 +65,32 @@ impl<R: Read + Seek> Reader<R> {
     /// Damage does not make this fail if there is at least one track left.
     /// Damaged tracks may be missing or shorter.
     pub fn open(reader: R) -> Result<Reader<R>> {
+        Reader::open_with(reader, false)
+    }
+
+    /// Like [`Reader::open`], but opens long fragmented files much faster from a
+    /// slow disk or over a network, if they have an index.
+    ///
+    /// This does not read all fragments, but only the first one and the end.
+    /// [`Reader::next_packet`] reads the others when it gets there, and works in
+    /// the same way as usual. After [`Reader::seek`] it goes there directly.
+    ///
+    /// The difference is in what the [tracks](Reader::tracks) know:
+    ///
+    /// - [`Track::samples`] and similar methods only have the samples of the
+    ///   fragments that were read, and [`Reader::read_sample`] only reads these.
+    ///   A seek can replace them with others, which changes their indexes.
+    /// - [`Track::duration`] can be too long if a track ends before the others.
+    /// - After a seek, a subtitle that started more than 30 seconds before may be
+    ///   missing.
+    ///
+    /// [`Reader::read_all_fragments`] gets the rest. Files without fragments or
+    /// without an index are opened as usual.
+    pub fn open_indexed(reader: R) -> Result<Reader<R>> {
+        Reader::open_with(reader, true)
+    }
+
+    fn open_with(reader: R, uses_index: bool) -> Result<Reader<R>> {
         let mut source = Source::new(reader)?;
         let mut budget = Budget::new(source.length());
         let mut tracks = None;
@@ -72,6 +101,7 @@ impl<R: Read + Seek> Reader<R> {
         // Only old MOV files do not tell.
         let mut format = Format::Mov;
         let mut position = 0;
+        let mut index = None;
         while let Some((kind, start, end)) = top_level_box(&mut source, position)? {
             if position == 0 && !is_mp4(&[&[0; 4], &kind[..]].concat()) {
                 return Err(Error::UnknownFormat);
@@ -104,6 +134,15 @@ impl<R: Read + Seek> Reader<R> {
                 _ => {}
             }
             position = end;
+            if let (b"moov", Some(tracks), None) = (&kind, &tracks, &index) {
+                let is_empty = tracks.iter().all(|track| track.sample_count() == 0);
+                if uses_index && is_empty && !defaults.is_empty() {
+                    index = Index::find(&mut source, position, tracks, &defaults)?;
+                    if index.is_some() {
+                        break;
+                    }
+                }
+            }
         }
         let mut tracks = match tracks {
             Some(tracks) => tracks,
@@ -121,14 +160,17 @@ impl<R: Read + Seek> Reader<R> {
             track.complete(!defaults.is_empty());
         }
         let positions = tracks.iter().map(|track| Some(track.first_position()));
-        Ok(Reader {
+        let mut reader = Reader {
             source,
             format,
             positions: positions.collect(),
             tracks,
             metadata,
             short_chapters,
-        })
+            index,
+        };
+        reader.start_index()?;
+        Ok(reader)
     }
 
     /// Whether it is an MP4 or a MOV file. Similar files such as M4A and 3GP count
@@ -187,6 +229,9 @@ impl<R: Read + Seek> Reader<R> {
             let is_selected = tracks.contains(&index);
             *position = is_selected.then(|| track.first_position());
         }
+        if let Some(index) = &mut self.index {
+            index.goal = Some(Goal::Start);
+        }
     }
 
     /// Reads the next sample of the selected tracks, or `None` at the end. Each
@@ -200,6 +245,7 @@ impl<R: Read + Seek> Reader<R> {
     /// After an error it is worth trying again, unless it is [`Error::Io`]: the
     /// damaged sample is skipped.
     pub fn next_packet(&mut self) -> Result<Option<Packet>> {
+        self.prepare()?;
         let next = self.tracks.iter().zip(&mut self.positions).enumerate();
         let next = next.filter_map(|(index, (track, position))| {
             let presented = track.presented(position.as_mut()?)?;
@@ -226,10 +272,13 @@ impl<R: Read + Seek> Reader<R> {
     /// Reset the decoders before giving them the next packet. What they return
     /// for earlier times is not to be presented.
     pub fn seek(&mut self, time: Duration) {
+        if let Some(index) = &mut self.index {
+            index.goal = Some(Goal::Time(time));
+            return;
+        }
         for (track, position) in self.tracks.iter().zip(&mut self.positions) {
             if let Some(position) = position {
-                let time = time.as_nanos() * u128::from(track.timescale()) / 1_000_000_000;
-                *position = track.position_at(i64::try_from(time).unwrap_or(i64::MAX));
+                *position = track.position_at(track.units_of(time));
             }
         }
     }
@@ -238,7 +287,7 @@ impl<R: Read + Seek> Reader<R> {
 /// Type, start of the contents and end of the box at a position in the file.
 /// Returns `None` at the end, and where there is no box. One that is too long
 /// ends with the file.
-fn top_level_box<R: Read + Seek>(
+pub(crate) fn top_level_box<R: Read + Seek>(
     source: &mut Source<R>,
     position: u64,
 ) -> Result<Option<([u8; 4], u64, u64)>> {

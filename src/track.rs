@@ -1,6 +1,7 @@
 //! `trak`: a track and the samples in it.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::boxes::{Fields, boxes, find, need, put_box};
 use crate::description::{SampleDescription, Units};
@@ -96,17 +97,21 @@ pub struct Track {
     samples: Samples,
     /// Decoding time after the last sample, as in the file.
     pub(crate) end: i64,
+    /// Whether a fragment told when its samples are.
+    pub(crate) is_placed: bool,
     /// What to present, in this order. There is always at least one.
     parts: Vec<Part>,
     /// Whether the last part goes on up to the end.
     pub(crate) is_open: bool,
     /// Presentation time after all samples.
-    media_end: i64,
+    pub(crate) media_end: i64,
     /// The smallest and the largest time from decoding to presentation.
     min_time_offset: i64,
     max_time_offset: i64,
     /// Whether the decoding times never go back.
     is_sorted: bool,
+    /// That of the last sample.
+    last_time: i64,
 }
 
 /// A part of a track to present, from one of its edits.
@@ -136,7 +141,8 @@ pub(crate) struct Position {
     part: usize,
     /// Index of the next sample.
     pub index: usize,
-    /// Index after the last sample that the part needs.
+    /// Index after the last sample that the part needs. This is `usize::MAX` if
+    /// it needs all of them.
     end: usize,
 }
 
@@ -273,12 +279,14 @@ impl Track {
             descriptions: SampleDescription::parse_all(stsd, &handler, &external)?,
             samples: Samples::default(),
             end: 0,
+            is_placed: false,
             parts: Vec::new(),
             is_open: true,
-            media_end: 0,
-            min_time_offset: 0,
-            max_time_offset: 0,
+            media_end: i64::MIN,
+            min_time_offset: i64::MAX,
+            max_time_offset: i64::MIN,
             is_sorted: true,
+            last_time: i64::MIN,
         };
         // It is empty in fragmented files, and sometimes parts are missing.
         if let Ok(table) = SampleTable::new(table) {
@@ -295,20 +303,6 @@ impl Track {
     /// Finds out what to present, after all samples were added.
     pub(crate) fn complete(&mut self, is_fragmented: bool) {
         self.samples.shrink();
-        let mut media_end = i64::MIN;
-        let mut time_offsets = (i64::MAX, i64::MIN);
-        let mut last_time = i64::MIN;
-        for sample in self.samples.iter() {
-            media_end = media_end.max(sample.time.saturating_add(sample.duration.into()));
-            let offset = sample.time.saturating_sub(sample.decode_time);
-            time_offsets = (time_offsets.0.min(offset), time_offsets.1.max(offset));
-            self.is_sorted &= last_time <= sample.decode_time;
-            last_time = sample.decode_time;
-        }
-        if self.samples.len() > 0 {
-            self.media_end = media_end;
-            (self.min_time_offset, self.max_time_offset) = time_offsets;
-        }
         // Fragments come after what the header knows of.
         let last = self.edits.last();
         self.is_open = is_fragmented || last.is_none_or(|edit| edit.duration == 0);
@@ -395,7 +389,7 @@ impl Track {
         let mut position = Position {
             part: index,
             index: 0,
-            end: self.samples.len(),
+            end: usize::MAX,
         };
         if part.end < i64::MAX {
             let end = part.end.saturating_sub(part.offset);
@@ -406,23 +400,97 @@ impl Track {
             position.end -= last.take_while(|sample| sample.time >= end).count();
         }
         let is_whole = self.parts.len() == 1 && part.end == i64::MAX;
-        if time > part.start {
-            let time = time.min(part.end.saturating_sub(1));
-            let time = time.saturating_sub(part.offset);
-            position.index = match is_whole {
-                true => self.key_sample_at(time),
-                false => self.key_sample_before(time),
-            };
-        } else if part.start > i64::MIN {
-            let start = part.start.saturating_sub(part.offset);
-            let is_compressed = self.descriptions.iter().all(|d| d.units.is_none());
-            let preroll = match self.kind {
-                TrackKind::Audio if is_compressed => i64::from(self.timescale) / PREROLL,
-                _ => 0,
-            };
-            position.index = self.key_sample_before(start.saturating_sub(preroll));
+        let search_time = self.search_time(part, time);
+        if time > part.start && is_whole {
+            position.index = self.key_sample_at(search_time);
+        } else if search_time > i64::MIN {
+            position.index = self.key_sample_before(search_time);
         }
         position
+    }
+
+    /// The time in the samples to look for a key sample at, in order to start a
+    /// part or go on in it. `i64::MIN` is for the first sample.
+    fn search_time(&self, part: Part, time: i64) -> i64 {
+        if time > part.start {
+            let time = time.min(part.end.saturating_sub(1));
+            return time.saturating_sub(part.offset);
+        }
+        if part.start == i64::MIN {
+            return i64::MIN;
+        }
+        let is_compressed = self.descriptions.iter().all(|d| d.units.is_none());
+        let preroll = match self.kind {
+            TrackKind::Audio if is_compressed => i64::from(self.timescale) / PREROLL,
+            _ => 0,
+        };
+        part.start
+            .saturating_sub(part.offset)
+            .saturating_sub(preroll)
+    }
+
+    /// Like `search_time`, for a track with one part.
+    pub(crate) fn search_time_at(&self, time: i64) -> i64 {
+        self.search_time(self.parts[0], time)
+    }
+
+    pub(crate) fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Forgets the samples, before those of a fragment somewhere else.
+    pub(crate) fn clear(&mut self) {
+        self.samples = Samples::default();
+        self.end = 0;
+        self.last_time = i64::MIN;
+        self.is_placed = false;
+    }
+
+    /// Decoding time after the last sample.
+    pub(crate) fn next_time(&self) -> i64 {
+        self.end.saturating_add(self.shift)
+    }
+
+    /// When the first sample after those that are known is due.
+    pub(crate) fn next_due(&self) -> i64 {
+        self.next_time().saturating_add(self.parts[0].offset)
+    }
+
+    /// Sets the time after all samples, in nanoseconds, if none is known.
+    pub(crate) fn set_end(&mut self, end: i64) {
+        self.media_end = self.media_end.max(self.units_of_nanoseconds(end.into()));
+    }
+
+    /// Whether samples up to a presentation time are known.
+    pub(crate) fn has_reached(&self, time: i64) -> bool {
+        self.next_time() > time.saturating_sub(self.min_time_offset)
+    }
+
+    /// Whether there is a key sample at or before a time.
+    pub(crate) fn has_key_before(&self, time: i64) -> bool {
+        let mut keys = self.samples.keys_before(self.end_of_search(time));
+        keys.any(|(_, sample)| sample.time <= time)
+    }
+
+    /// The same position as one in another version of this track, which has fewer
+    /// samples.
+    pub(crate) fn position_like(&self, other: &Track, position: &Position) -> Position {
+        let sample = other.sample(position.index);
+        let time = sample.map_or(other.next_time(), |sample| sample.decode_time);
+        Position {
+            index: self.samples.partition_point(|t| t < time),
+            ..*position
+        }
+    }
+
+    /// Converts a time to units of the track.
+    pub(crate) fn units_of(&self, time: Duration) -> i64 {
+        self.units_of_nanoseconds(i128::try_from(time.as_nanos()).unwrap_or(i128::MAX))
+    }
+
+    fn units_of_nanoseconds(&self, time: i128) -> i64 {
+        let time = time * i128::from(self.timescale) / 1_000_000_000;
+        i64::try_from(time).unwrap_or(i64::MAX)
     }
 
     /// Like [`Track::key_sample_at`], but does not go through all samples, and
@@ -442,7 +510,7 @@ impl Track {
 
     /// The sample at a position. This goes on to the next part if necessary.
     pub(crate) fn presented(&self, position: &mut Position) -> Option<Presented> {
-        while position.index >= position.end {
+        while position.index >= position.end.min(self.samples.len()) {
             if position.part + 1 >= self.parts.len() {
                 return None;
             }
@@ -489,6 +557,7 @@ impl Track {
                 if room > 0 {
                     count = count.min(room);
                     samples.extend_last(count * run.size, run.duration.saturating_mul(count));
+                    self.media_end = self.media_end.max(samples.end_time());
                     self.advance(&mut run, count);
                     continue;
                 }
@@ -506,7 +575,13 @@ impl Track {
                 is_key: run.is_key,
                 description: run.description,
             };
+            let time_offset = sample.time.saturating_sub(decode_time);
+            self.min_time_offset = self.min_time_offset.min(time_offset);
+            self.max_time_offset = self.max_time_offset.max(time_offset);
+            self.is_sorted &= self.last_time <= decode_time;
+            self.last_time = decode_time;
             self.samples.push(sample, run.time_offset);
+            self.media_end = self.media_end.max(self.samples.end_time());
             self.advance(&mut run, count);
         }
         true

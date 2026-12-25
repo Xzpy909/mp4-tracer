@@ -38,6 +38,7 @@ mod description;
 mod entry;
 mod error;
 mod fragment;
+mod index;
 mod metadata;
 mod movie;
 mod reader;
