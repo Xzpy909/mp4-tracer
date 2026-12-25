@@ -81,6 +81,7 @@ pub(crate) fn add_fragment(
             let (version, _) = tfdt.version()?;
             let start = i64::try_from(tfdt.time(version)?);
             track.end = start.map_err(|_| Error::Invalid("start of a fragment"))?;
+            track.is_placed = true;
         }
         data_end = base;
         for (_, trun) in boxes(traf.0).filter(|(kind, _)| kind == b"trun") {

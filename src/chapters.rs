@@ -55,6 +55,7 @@ impl<R: Read + Seek> Reader<R> {
     /// This does not change what [`Reader::next_packet`] returns next.
     pub fn chapters(&mut self) -> Result<Vec<Chapter>> {
         if let Some(track) = self.chapter_track() {
+            self.read_all_fragments()?;
             let chapters = self.chapters_of_track(track)?;
             if !chapters.is_empty() {
                 return Ok(chapters);

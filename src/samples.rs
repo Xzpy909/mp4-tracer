@@ -111,6 +111,12 @@ impl Samples {
         }
     }
 
+    /// Presentation time after the last sample.
+    pub fn end_time(&self) -> i64 {
+        let offset = self.entries.last().map_or(0, |last| last.time_offset);
+        self.end.saturating_add(offset.into())
+    }
+
     /// Gives back the memory that was kept for more samples.
     pub fn shrink(&mut self) {
         self.blocks.shrink_to_fit();

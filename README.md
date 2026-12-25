@@ -76,6 +76,10 @@ for chapter in reader.chapters()? {
 Chapters can have tracks of their own, with names or pictures. An app should not
 offer them as subtitles or video, so check `Track::is_chapters`.
 
+Long fragmented files on a slow disk or a network open much faster with
+`Reader::open_indexed`, if they have an index. It reads fragments only when they
+are needed, so `Track::samples` does not have all samples then.
+
 If a track has several descriptions, `packet.sample.description` tells which one
 a sample needs.
 
@@ -139,7 +143,8 @@ read. Fragmented files are not written.
    fragmented files.
 2. **More from the file**: edit lists with several parts, titles and other
    metadata, cover pictures and chapters (done), and keeping them in copies.
-3. **Speed**: opening long files faster and with less memory.
+3. **Speed** (done): opening long files with less memory, and fragmented files
+   from their index.
 4. **Writing** (done): new files from encoded samples, and copies of tracks.
 
 ## Tests

@@ -391,6 +391,7 @@ impl<W: Write + Seek> Writer<W> {
         reader: &mut Reader<R>,
         tracks: &[usize],
     ) -> Result<Vec<usize>> {
+        reader.read_all_fragments()?;
         let mut settings = Vec::new();
         for &index in tracks {
             let track = reader.tracks().get(index);
