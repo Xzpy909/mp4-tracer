@@ -41,6 +41,7 @@ mod fragment;
 mod metadata;
 mod movie;
 mod reader;
+mod samples;
 mod source;
 mod table;
 mod text;
