@@ -33,20 +33,25 @@
 //! ```
 
 mod boxes;
+mod chapters;
 mod description;
 mod entry;
 mod error;
 mod fragment;
+mod metadata;
 mod movie;
 mod reader;
 mod source;
 mod table;
+mod text;
 mod track;
 mod writer;
 
 pub use boxes::FourCc;
+pub use chapters::Chapter;
 pub use description::{AudioInfo, Codec, PcmFormat, SampleDescription, VideoInfo};
 pub use error::{Error, Result};
+pub use metadata::{Metadata, Picture, PictureFormat, Tag, TagKind, TagValue};
 pub use reader::{Packet, Reader, is_mp4};
 pub use track::{Edit, Sample, Track, TrackKind};
 pub use writer::{SampleInfo, TrackSettings, Writer};

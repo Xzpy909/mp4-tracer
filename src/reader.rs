@@ -3,19 +3,23 @@ use std::ops::Range;
 use std::time::Duration;
 
 use crate::boxes::{Fields, find};
+use crate::chapters::parse_chpl;
 use crate::fragment::{Defaults, add_fragment};
 use crate::source::Source;
 use crate::track::{Budget, Position};
-use crate::{Error, Format, Result, Sample, Track};
+use crate::{Error, Format, Metadata, Result, Sample, Track};
 
 /// An open MP4 or MOV file.
 ///
 /// Any sample can be read at any time with [`Reader::read_sample`]. To go
 /// through several tracks at once, use [`Reader::next_packet`].
 pub struct Reader<R> {
-    source: Source<R>,
+    pub(crate) source: Source<R>,
     format: Format,
     tracks: Vec<Track>,
+    metadata: Metadata,
+    /// Start and title of the chapters in a `chpl` box.
+    pub(crate) short_chapters: Vec<(Duration, String)>,
     /// For each track, where `next_packet` goes on, or `None` if it is not
     /// selected.
     positions: Vec<Option<Position>>,
@@ -62,6 +66,8 @@ impl<R: Read + Seek> Reader<R> {
         let mut budget = Budget::new(source.length());
         let mut tracks = None;
         let mut defaults = Vec::new();
+        let mut metadata = Metadata::default();
+        let mut short_chapters = Vec::new();
         let mut data = Vec::new();
         // Only old MOV files do not tell.
         let mut format = Format::Mov;
@@ -82,6 +88,10 @@ impl<R: Read + Seek> Reader<R> {
                     source.read_to(start, end - start, &mut data)?;
                     let moov = Fields(&data);
                     defaults = Defaults::find(moov);
+                    metadata = Metadata::parse(moov);
+                    if let Some(chpl) = find(moov, &[b"udta", b"chpl"]) {
+                        short_chapters = parse_chpl(chpl);
+                    }
                     tracks = Some(find_tracks(moov, &mut budget)?);
                 }
                 // Fragments can only come after the header.
@@ -103,7 +113,11 @@ impl<R: Read + Seek> Reader<R> {
         for description in tracks.iter_mut().flat_map(|track| &mut track.descriptions) {
             description.set_format_of_file(format);
         }
+        let chapter_ids = tracks.iter().flat_map(|track| track.chapter_ids.clone());
+        let mut chapter_ids: Vec<u32> = chapter_ids.collect();
+        chapter_ids.sort_unstable();
         for track in &mut tracks {
+            track.is_chapters = chapter_ids.binary_search(&track.id()).is_ok();
             track.complete(!defaults.is_empty());
         }
         let positions = tracks.iter().map(|track| Some(track.first_position()));
@@ -112,6 +126,8 @@ impl<R: Read + Seek> Reader<R> {
             format,
             positions: positions.collect(),
             tracks,
+            metadata,
+            short_chapters,
         })
     }
 
@@ -124,6 +140,11 @@ impl<R: Read + Seek> Reader<R> {
     /// All tracks. Other methods take an index in this list.
     pub fn tracks(&self) -> &[Track] {
         &self.tracks
+    }
+
+    /// Its title, cover and other tags.
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
     }
 
     /// How long the longest track is.
