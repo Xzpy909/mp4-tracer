@@ -26,46 +26,60 @@ pub fn copy(data: &[u8], format: Format) -> Result<Vec<u8>> {
     Ok(writer.finish()?.into_inner())
 }
 
+/// A box with contents made of several parts.
+pub fn make(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let contents = parts.concat();
+    let mut data = (contents.len() as u32 + 8).to_be_bytes().to_vec();
+    data.extend(kind);
+    data.extend(contents);
+    data
+}
+
+/// Numbers with 32 bits.
+pub fn words(values: &[i64]) -> Vec<u8> {
+    let bytes = values.iter().map(|&value| (value as u32).to_be_bytes());
+    bytes.flatten().collect()
+}
+
+/// Replaces each box in some contents.
+pub fn map_boxes(mut data: &[u8], mut change: impl FnMut(&[u8; 4], &[u8]) -> Vec<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    while !data.is_empty() {
+        let size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        out.extend(change(data[4..8].try_into().unwrap(), &data[8..size]));
+        data = &data[size..];
+    }
+    out
+}
+
+/// Changes the contents of `moov` in a file that has it at the end.
+pub fn change_movie(data: &[u8], change: impl Fn(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    map_boxes(data, |kind, contents| match kind {
+        b"moov" => make(kind, &[&change(contents)]),
+        _ => make(kind, &[contents]),
+    })
+}
+
 /// Replaces the edit lists of a file that has its header at the end.
 pub fn replace_edits(data: &[u8], edits: &[&[(u32, i32)]]) -> Vec<u8> {
-    fn make(kind: &[u8], contents: &[u8]) -> Vec<u8> {
-        let size = contents.len() as u32 + 8;
-        [&size.to_be_bytes(), kind, contents].concat()
-    }
-    /// Replaces each box in some contents.
-    fn map(mut data: &[u8], mut change: impl FnMut(&[u8], &[u8]) -> Vec<u8>) -> Vec<u8> {
-        let mut out = Vec::new();
-        while !data.is_empty() {
-            let size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
-            out.extend(change(&data[4..8], &data[8..size]));
-            data = &data[size..];
-        }
-        out
-    }
-    let mut edits = edits.iter();
-    let mut change_track = |trak: &[u8]| {
-        let edits = edits.next().unwrap();
-        let mut elst = [0, edits.len() as u32].map(u32::to_be_bytes).concat();
-        for (duration, start) in *edits {
-            elst.extend(duration.to_be_bytes());
-            elst.extend(start.to_be_bytes());
-            elst.extend(0x1_0000u32.to_be_bytes());
-        }
-        let edts = make(b"edts", &make(b"elst", &elst));
-        map(trak, |kind, contents| match kind {
-            b"edts" => edts.clone(),
-            _ => make(kind, contents),
-        })
-    };
-    map(data, |kind, contents| match kind {
-        b"moov" => {
-            let moov = map(contents, |kind, contents| match kind {
-                b"trak" => make(kind, &change_track(contents)),
-                _ => make(kind, contents),
+    change_movie(data, |moov| {
+        let mut edits = edits.iter();
+        map_boxes(moov, |kind, contents| {
+            if kind != b"trak" {
+                return make(kind, &[contents]);
+            }
+            let edits = edits.next().unwrap();
+            let mut elst = words(&[0, edits.len() as i64]);
+            for &(duration, start) in *edits {
+                elst.extend(words(&[duration.into(), start.into(), 0x1_0000]));
+            }
+            let edts = make(b"edts", &[&make(b"elst", &[&elst])]);
+            let trak = map_boxes(contents, |kind, contents| match kind {
+                b"edts" => edts.clone(),
+                _ => make(kind, &[contents]),
             });
-            make(kind, &moov)
-        }
-        _ => make(kind, contents),
+            make(kind, &[&trak])
+        })
     })
 }
 
@@ -75,6 +89,92 @@ pub fn clip_with_edits() -> Vec<u8> {
     let video = [(300, 9000), (100, -1), (1000, 1024)];
     let sound = [(300, 9000), (1100, 1024)];
     replace_edits(&clip("clip.mp4"), &[&video, &sound])
+}
+
+/// The files to damage.
+pub fn clips_to_damage() -> Vec<Vec<u8>> {
+    let mut clips = CLIPS.map(clip).to_vec();
+    clips.push(clip_with_edits());
+    clips.push(clip_with_tags());
+    clips
+}
+
+/// A box as in `ilst`.
+pub fn tag(kind: &[u8; 4], data_type: i64, value: &[u8]) -> Vec<u8> {
+    make(kind, &[&make(b"data", &[&words(&[data_type, 0]), value])])
+}
+
+/// A clip with tags, a cover, and chapters stored in both ways. The names are
+/// different, to tell which is which.
+pub fn clip_with_tags() -> Vec<u8> {
+    let ilst = [
+        tag(b"\xa9nam", 1, b"Moonforge"),
+        tag(b"covr", 13, b"\xff\xd8\xff\xe0"),
+        tag(b"trkn", 0, &[0, 0, 0, 3, 0, 12, 0, 0]),
+    ];
+    let meta = make(
+        b"meta",
+        &[
+            &[0; 4],
+            &make(b"hdlr", &[&[0; 8], b"mdirappl", &[0; 9]]),
+            &make(b"ilst", &[&ilst.concat()]),
+        ],
+    );
+    let mut chpl = vec![1, 0, 0, 0, 0, 0, 0, 0, 2];
+    for (start, title) in [(4_000_000u64, "Two"), (0, "One")] {
+        chpl.extend(start.to_be_bytes());
+        chpl.push(title.len() as u8);
+        chpl.extend(title.bytes());
+    }
+    let udta = make(b"udta", &[&meta, &make(b"chpl", &[&chpl])]);
+    add_chapter_track(&clip("clip.mp4"), &udta, &[b"First", b"", b"M\x9anch"])
+}
+
+/// Adds a track with chapters of 0.3 s to a file with its header at the end, and
+/// more to `moov`.
+pub fn add_chapter_track(data: &[u8], more: &[u8], titles: &[&[u8]]) -> Vec<u8> {
+    let count = titles.len() as i64;
+    let samples = titles.iter().map(|title| {
+        let size = (title.len() as u16).to_be_bytes();
+        // How the text looks comes after it.
+        [&size, *title, b"\0\0\0\x0cencd\0\0\x01\0"].concat()
+    });
+    let samples: Vec<_> = samples.collect();
+    let sizes: Vec<_> = samples.iter().map(|sample| sample.len() as i64).collect();
+    let build = |offset| {
+        let tkhd = [&[0, 0, 0, 9][..], &[0; 17]].concat();
+        let hdlr = make(b"hdlr", &[&[0; 8], b"text", &[0; 13]]);
+        let stbl = [
+            make(b"stsd", &[&words(&[0, 1]), &make(b"text", &[&[0; 8]])]),
+            make(b"stts", &[&words(&[0, 1, count, 300])]),
+            make(b"stsz", &[&words(&[0, 0, count]), &words(&sizes)]),
+            make(b"stsc", &[&words(&[0, 1, 1, count, 1])]),
+            make(b"stco", &[&words(&[0, 1, offset])]),
+        ];
+        let mdia = [
+            make(b"mdhd", &[&words(&[0, 0, 0, 1000, 0, 0])]),
+            hdlr,
+            make(b"minf", &[&make(b"stbl", &[&stbl.concat()])]),
+        ];
+        let trak = make(
+            b"trak",
+            &[
+                &make(b"tkhd", &[&words(&tkhd)]),
+                &make(b"mdia", &[&mdia.concat()]),
+            ],
+        );
+        let tref = make(b"tref", &[&make(b"chap", &[&words(&[9])])]);
+        change_movie(data, |moov| {
+            let moov = map_boxes(moov, |kind, contents| match kind {
+                b"trak" => make(kind, &[contents, &tref]),
+                b"udta" => Vec::new(),
+                _ => make(kind, &[contents]),
+            });
+            [&moov, &trak, more].concat()
+        })
+    };
+    let offset = build(0).len() as i64 + 8;
+    [build(offset), make(b"mdat", &[&samples.concat()])].concat()
 }
 
 pub fn crc32(data: &[u8]) -> u32 {
@@ -91,6 +191,7 @@ pub fn read_all(data: &[u8]) -> usize {
         return 0;
     };
     reader.duration();
+    let _ = reader.chapters();
     let mut total = 0;
     for track in reader.tracks() {
         total += track.sample_count();

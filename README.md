@@ -26,7 +26,9 @@ It is written from the public specifications: the ISO base media file format
 | Times | Presentation and decoding times |
 | Edit lists | Cuts, pauses, repeated parts and late starts, also when seeking |
 | Seeking | To the last key frame before a time |
-| Also | Size, pixel aspect, rotation, language |
+| Metadata | Titles and other tags, and covers, in the ways of iTunes and QuickTime |
+| Chapters | Text tracks and the list of Nero |
+| Also | Size, pixel aspect, rotation, language, names of tracks |
 
 Files that are damaged or cut short give what is still there. A recording that
 was interrupted before its header was written cannot be read.
@@ -59,6 +61,20 @@ With [r264-tracer](https://github.com/Xzpy909/r264-tracer), `config` goes to
 `Decoder::configure`, and each packet to
 `Decoder::decode_sample(&packet.data, Some(packet.sample.time))`. Call
 `Decoder::reset` after a seek.
+
+For what the file says about itself:
+
+```rust
+let metadata = reader.metadata();
+let title = metadata.text(TagKind::Title);
+let cover = metadata.cover(); // JPEG or PNG
+for chapter in reader.chapters()? {
+    println!("{:?} {}", chapter.start, chapter.title);
+}
+```
+
+Chapters can have tracks of their own, with names or pictures. An app should not
+offer them as subtitles or video, so check `Track::is_chapters`.
 
 If a track has several descriptions, `packet.sample.description` tells which one
 a sample needs.
@@ -121,8 +137,8 @@ read. Fragmented files are not written.
 
 1. **Reading** (done): tracks, samples, times and seeking, in MP4, MOV and
    fragmented files.
-2. **More from the file**: edit lists with several parts (done), titles and other
-   metadata, cover pictures, chapters.
+2. **More from the file**: edit lists with several parts, titles and other
+   metadata, cover pictures and chapters (done), and keeping them in copies.
 3. **Speed**: opening long files faster and with less memory.
 4. **Writing** (done): new files from encoded samples, and copies of tracks.
 
@@ -141,7 +157,8 @@ MOV, and compares what FFmpeg decodes from the copies:
 cargo test --release --test ffmpeg_sweep -- --ignored
 ```
 
-This also compares what is presented of files with several edits.
+This also compares what is presented of files with several edits, and tags and
+chapters.
 
 The other reads and copies damaged files with overflow checks on, and fails if any of them
 causes a panic:

@@ -8,12 +8,13 @@
 
 mod common;
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{copy, crc32, open, replace_edits};
-use mp4_tracer::{Codec, Error, Format, Track};
+use mp4_tracer::{Codec, Error, Format, TagKind, Track};
 
 const X264: &str = "-c:v libx264 -g 8 -bf 2 -pix_fmt yuv420p";
 
@@ -220,6 +221,110 @@ fn edits_match_ffmpeg() {
         }
     }
     std::fs::remove_file(&path).unwrap();
+}
+
+/// Compares tags and chapters with what FFmpeg reads.
+#[test]
+#[ignore = "needs FFmpeg"]
+fn tags_and_chapters_match_ffmpeg() {
+    let path = |name: &str| {
+        let name = format!("mp4-tracer-tags-{}-{name}", std::process::id());
+        std::env::temp_dir().join(name)
+    };
+    let source = path("source.txt");
+    let mut tags = String::from(";FFMETADATA1\n");
+    for (name, value) in [
+        ("title", "Moonforge ☾"),
+        ("artist", "Whiplash"),
+        ("album", "Calypso"),
+        ("genre", "Jazz"),
+        ("date", "2020"),
+        ("comment", "Hello"),
+        ("copyright", "nobody"),
+        ("track", "3/12"),
+    ] {
+        writeln!(tags, "{name}={value}").unwrap();
+    }
+    for number in 0..300 {
+        let (start, end) = (number * 5, number * 5 + 5);
+        let chapter = format!("TIMEBASE=1/1000\nSTART={start}\nEND={end}\ntitle=Part {number}");
+        writeln!(tags, "[CHAPTER]\n{chapter}").unwrap();
+    }
+    std::fs::write(&source, tags).unwrap();
+    let cover = path("cover.png");
+    run(
+        "ffmpeg",
+        "-y -f lavfi -i testsrc=size=64x48 -frames:v 1",
+        &cover,
+    );
+
+    for (name, options) in [
+        ("a.mp4", "-map 2 -c:v:1 copy -disposition:v:1 attached_pic"),
+        ("b.mov", ""),
+        ("c.mov", "-movflags use_metadata_tags"),
+        ("d.mp4", "-movflags use_metadata_tags+faststart"),
+        ("e.mp4", "-movflags frag_keyframe"),
+    ] {
+        let path = path(name);
+        let options = format!(
+            "-y -f lavfi -i testsrc2=size=64x48:rate=10:duration=2 -i {} -i {} \
+                -map 0 -map_metadata 1 -map_chapters 1 {X264} {options}",
+            source.display(),
+            cover.display(),
+        );
+        run("ffmpeg", &options, &path);
+        let data = std::fs::read(&path).unwrap();
+        let mut reader = open(&data).unwrap();
+
+        let output = run(
+            "ffprobe",
+            "-of default=nk=0:nw=1 -show_entries format_tags",
+            &path,
+        );
+        let output = String::from_utf8(output).unwrap();
+        let metadata = reader.metadata();
+        let mut count = 0;
+        for (key, kind) in [
+            ("title", TagKind::Title),
+            ("artist", TagKind::Artist),
+            ("album", TagKind::Album),
+            ("genre", TagKind::Genre),
+            ("date", TagKind::Date),
+            ("comment", TagKind::Comment),
+            ("copyright", TagKind::Copyright),
+            ("encoder", TagKind::Encoder),
+        ] {
+            let start = format!("TAG:{key}=");
+            let theirs = output.lines().find_map(|line| line.strip_prefix(&start));
+            assert_eq!(metadata.text(kind), theirs, "{name}: {key}");
+            count += usize::from(theirs.is_some());
+        }
+        assert!(count >= 7, "{name}: {output}");
+        if output.contains("TAG:track=3/12") {
+            assert_eq!(metadata.number(TagKind::Track), Some(3), "{name}");
+        }
+        let original = std::fs::read(&cover).unwrap();
+        let expected = (name == "a.mp4").then_some(&original);
+        assert_eq!(
+            metadata.cover().map(|cover| &cover.data),
+            expected,
+            "{name}"
+        );
+
+        let output = run("ffprobe", "-of csv=p=0 -show_chapters", &path);
+        let output = String::from_utf8(output).unwrap();
+        let chapters = reader.chapters().unwrap();
+        assert_eq!(chapters.len(), 300, "{name}");
+        assert_eq!(output.lines().count(), 300, "{name}");
+        for (ours, theirs) in chapters.iter().zip(output.lines()) {
+            let theirs: Vec<_> = theirs.split(',').collect();
+            let start = format!("{:.6}", ours.start.as_secs_f64());
+            assert_eq!([&start, &ours.title[..]], [theirs[3], theirs[6]], "{name}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::remove_file(&source).unwrap();
+    std::fs::remove_file(&cover).unwrap();
 }
 
 fn check_copies(name: &str, path: &Path, codecs: &[Codec]) {

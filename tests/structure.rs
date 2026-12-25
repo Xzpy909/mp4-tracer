@@ -2,23 +2,8 @@
 
 mod common;
 
-use common::{open, read_all};
+use common::{make, open, read_all, words};
 use mp4_tracer::{Codec, Error, Sample, Track, TrackKind};
-
-/// A box with contents made of several parts.
-fn make(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
-    let contents = parts.concat();
-    let mut data = (contents.len() as u32 + 8).to_be_bytes().to_vec();
-    data.extend(kind);
-    data.extend(contents);
-    data
-}
-
-/// Numbers with 32 bits.
-fn words(values: &[i64]) -> Vec<u8> {
-    let bytes = values.iter().map(|&value| (value as u32).to_be_bytes());
-    bytes.flatten().collect()
-}
 
 const IDENTITY: [i64; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
