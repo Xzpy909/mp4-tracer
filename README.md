@@ -127,8 +127,10 @@ cargo run --release --example copy -- clip.mov new.mp4
 | Other codecs | Copying to a file of the same format |
 | Also | B-frames, late starts, rotation, language, pixel aspect, colors, files over 4 GiB |
 
-Copies keep the edit lists. They do not have titles and other metadata, and no
-links between tracks such as chapters. Encrypted tracks cannot be copied.
+Copies keep the edit lists, titles and other metadata, covers and chapters.
+`Writer::set_metadata` and `Writer::set_chapters` set others, also in new files.
+Of chapters in several languages, only one remains. Encrypted tracks cannot be
+copied.
 
 The header comes at the end of the file, so a file without `finish` cannot be
 read. Fragmented files are not written.
@@ -137,8 +139,8 @@ read. Fragmented files are not written.
 
 1. **Reading** (done): tracks, samples, times and seeking, in MP4, MOV and
    fragmented files.
-2. **More from the file**: edit lists with several parts, titles and other
-   metadata, cover pictures and chapters (done), and keeping them in copies.
+2. **More from the file** (done): edit lists with several parts, titles and other
+   metadata, cover pictures and chapters, also in copies.
 3. **Speed**: opening long files faster and with less memory.
 4. **Writing** (done): new files from encoded samples, and copies of tracks.
 

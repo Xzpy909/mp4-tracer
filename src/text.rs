@@ -37,9 +37,24 @@ fn mac_roman(byte: u8) -> char {
     }
 }
 
+/// The start of a text, with whole characters and up to a number of bytes.
+pub(crate) fn cut(text: &str, max: usize) -> &str {
+    let mut size = text.len().min(max);
+    while !text.is_char_boundary(size) {
+        size -= 1;
+    }
+    &text[..size]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cuts_between_characters() {
+        assert_eq!(cut("aö", 2), "a");
+        assert_eq!(cut("aö", 3), "aö");
+    }
 
     #[test]
     fn encodings() {

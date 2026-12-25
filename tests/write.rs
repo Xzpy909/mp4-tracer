@@ -118,7 +118,10 @@ fn copying_does_not_disturb_the_reader() {
     reader.next_packet().unwrap();
     let mut writer = writer(Format::Mp4);
     // Only one of them, and twice.
-    assert_eq!(writer.copy(&mut reader, &[0, 0]).unwrap(), [0, 1]);
+    assert_eq!(
+        writer.copy(&mut reader, &[0, 0]).unwrap(),
+        [Some(0), Some(1)]
+    );
     let packet = reader.next_packet().unwrap().unwrap();
     assert_eq!(packet.track, 1);
     assert_eq!(packet.sample, reader.tracks()[1].sample(1).unwrap());

@@ -3,9 +3,11 @@
 use std::io::{Read, Seek};
 use std::time::Duration;
 
-use crate::boxes::Fields;
-use crate::text::decode;
-use crate::{Error, Reader, Result, TrackKind};
+use crate::boxes::{Fields, put_box, put_u32s};
+use crate::entry::Entry;
+use crate::text::{cut, decode};
+use crate::writer::IDENTITY;
+use crate::{Error, Format, Reader, Result, SampleInfo, TrackKind, TrackSettings};
 
 /// The most chapters that are read. Damaged edits could repeat them endlessly.
 const MAX_CHAPTERS: usize = 1 << 16;
@@ -43,6 +45,92 @@ pub(crate) fn parse_chpl(mut chpl: Fields) -> Vec<(Duration, String)> {
     let _ = read();
     chapters.sort_by_key(|chapter| chapter.0);
     chapters
+}
+
+impl Chapter {
+    /// A chapter from one time to another.
+    pub fn new(start: Duration, end: Duration, title: impl Into<String>) -> Chapter {
+        let title = title.into();
+        Chapter { start, end, title }
+    }
+}
+
+/// Adds a `chpl` box, as long as there is room in it.
+pub(crate) fn put_chpl(out: &mut Vec<u8>, chapters: &[Chapter]) {
+    let chapters = &chapters[..chapters.len().min(u8::MAX.into())];
+    put_box(out, b"chpl", |out| {
+        put_u32s(out, &[1 << 24, 0]);
+        out.push(chapters.len() as u8);
+        for chapter in chapters {
+            let start = u64::try_from(chapter.start.as_nanos() / 100);
+            out.extend(start.unwrap_or(u64::MAX).to_be_bytes());
+            let title = cut(&chapter.title, u8::MAX.into());
+            out.push(title.len() as u8);
+            out.extend(title.bytes());
+        }
+    });
+}
+
+/// Units per second in the text tracks that this writes.
+const TIMESCALE: u32 = 1000;
+
+/// The latest time in a new file, so that times fit in 32 bits.
+pub(crate) const MAX_TIME: Duration = Duration::from_millis(1 << 31);
+
+/// Settings of a text track for chapters.
+pub(crate) fn chapter_track(format: Format) -> (TrackSettings, Entry) {
+    let mut header = Vec::new();
+    put_box(&mut header, b"gmhd", |out| {
+        // Copies the text over what is below, which nobody sees.
+        put_box(out, b"gmin", |out| {
+            out.extend([0, 0, 0, 0, 0, 0x40, 0x80, 0, 0x80, 0, 0x80, 0, 0, 0, 0, 0]);
+        });
+        put_box(out, b"text", |out| {
+            put_u32s(out, &[0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000]);
+        });
+    });
+    let mut contents = vec![0; 51];
+    // The data is in this file, and the text is in the middle.
+    contents[7] = 1;
+    contents[15] = 1;
+    let settings = TrackSettings {
+        kind: TrackKind::Text,
+        timescale: TIMESCALE,
+        language: *b"und",
+        is_enabled: false,
+        name: None,
+        matrix: IDENTITY,
+        placement: [0; 6],
+        size: [0; 2],
+        origin: Some((format, *b"text", header)),
+        descriptions: Vec::new(),
+    };
+    let entry = Entry {
+        format: *b"text",
+        contents,
+        table_version: 0,
+        units: None,
+    };
+    (settings, entry)
+}
+
+/// The samples of a text track. All start before `end`.
+pub(crate) fn chapter_samples(
+    chapters: &[Chapter],
+    end: Duration,
+) -> impl Iterator<Item = (SampleInfo, Vec<u8>)> {
+    // Boxes after the text say how it is coded: UTF-8.
+    const ENCODING: &[u8] = b"\0\0\0\x0cencd\x08\0\x01\0";
+
+    let time = |time: Duration| ((time.as_nanos() + 500_000) / 1_000_000) as i64;
+    chapters.iter().map(move |chapter| {
+        let start = time(chapter.start);
+        let duration = time(chapter.end.min(end)) - start;
+        let title = cut(&chapter.title, u16::MAX.into());
+        let size = (title.len() as u16).to_be_bytes();
+        let info = SampleInfo::new(start, u32::try_from(duration).unwrap_or(0));
+        (info, [&size, title.as_bytes(), ENCODING].concat())
+    })
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -86,7 +174,7 @@ impl<R: Read + Seek> Reader<R> {
         })
     }
 
-    fn chapters_of_track(&mut self, index: usize) -> Result<Vec<Chapter>> {
+    pub(crate) fn chapters_of_track(&mut self, index: usize) -> Result<Vec<Chapter>> {
         /// Most of a sample can only be how the text looks.
         const MAX_SIZE: u32 = 2 + u16::MAX as u32;
 

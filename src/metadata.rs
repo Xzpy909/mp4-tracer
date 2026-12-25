@@ -1,7 +1,10 @@
 //! `meta` and `udta`: titles, cover pictures and other tags.
 
-use crate::boxes::{Fields, boxes, find};
-use crate::text::{decode, decode_utf16};
+use std::collections::HashMap;
+
+use crate::Format;
+use crate::boxes::{Fields, boxes, find, put_box, put_u32s};
+use crate::text::{cut, decode, decode_utf16};
 
 /// Names in the file that are longer than this are left out, because many tags
 /// can share one.
@@ -121,7 +124,40 @@ pub enum PictureFormat {
     Other,
 }
 
+impl Picture {
+    /// Finds out the format from the start of a picture file.
+    pub fn new(data: Vec<u8>) -> Picture {
+        let format = picture_format(&data, 0);
+        Picture { format, data }
+    }
+}
+
+impl From<&str> for TagValue {
+    fn from(text: &str) -> TagValue {
+        TagValue::Text(text.to_string())
+    }
+}
+
+impl From<String> for TagValue {
+    fn from(text: String) -> TagValue {
+        TagValue::Text(text)
+    }
+}
+
+impl From<i64> for TagValue {
+    fn from(number: i64) -> TagValue {
+        TagValue::Integer(number)
+    }
+}
+
+impl From<Picture> for TagValue {
+    fn from(picture: Picture) -> TagValue {
+        TagValue::Picture(picture)
+    }
+}
+
 /// Names with four characters, in `ilst` or directly in `udta`.
+/// The first one of a kind is for new files.
 const SHORT_NAMES: [(&[u8; 4], TagKind); 35] = [
     (b"\xa9nam", TagKind::Title),
     (b"\xa9ART", TagKind::Artist),
@@ -160,11 +196,14 @@ const SHORT_NAMES: [(&[u8; 4], TagKind); 35] = [
     (b"\xa9aut", TagKind::Artist),
 ];
 
+/// What the names of tags that programs make up start with.
+const OWN_NAME: &[u8] = b"----:";
+
 /// What Apple's names start with. FFmpeg writes some of them without it.
 const PREFIX: &str = "com.apple.quicktime.";
 
-/// Names in a `keys` box.
-const LONG_NAMES: [(&str, TagKind); 26] = [
+/// Names in a `keys` box. The first one of a kind is for new files.
+const LONG_NAMES: [(&str, TagKind); 30] = [
     ("title", TagKind::Title),
     ("artist", TagKind::Artist),
     ("author", TagKind::Artist),
@@ -191,6 +230,10 @@ const LONG_NAMES: [(&str, TagKind); 26] = [
     ("software", TagKind::Encoder),
     ("encoder", TagKind::Encoder),
     ("artwork", TagKind::Cover),
+    ("synopsis", TagKind::LongDescription),
+    ("show", TagKind::Show),
+    ("season_number", TagKind::Season),
+    ("episode_sort", TagKind::Episode),
 ];
 
 /// Numbers in `gnre`, from 1. They are those of ID3v1.
@@ -298,6 +341,35 @@ impl Metadata {
         metadata
     }
 
+    /// Has no tags yet.
+    pub fn new() -> Metadata {
+        Metadata::default()
+    }
+
+    /// Adds a tag, with a name that fits the format of the file. For
+    /// [`TagKind::Other`] use [`Metadata::add_other`].
+    ///
+    /// ```
+    /// use mp4_tracer::{Metadata, TagKind, TagValue};
+    ///
+    /// let mut metadata = Metadata::new();
+    /// metadata.add(TagKind::Title, "Moonforge");
+    /// metadata.add(TagKind::Track, TagValue::NumberOf(3, 12));
+    /// ```
+    pub fn add(&mut self, kind: TagKind, value: impl Into<TagValue>) {
+        self.push(kind, "", value.into());
+    }
+
+    /// Adds a tag of another kind, with a name as in [`Tag::name`].
+    pub fn add_other(&mut self, name: &str, value: impl Into<TagValue>) {
+        self.push(TagKind::Other, name, value.into());
+    }
+
+    /// Removes all tags of a kind.
+    pub fn remove(&mut self, kind: TagKind) {
+        self.tags.retain(|tag| tag.kind != kind);
+    }
+
     /// All tags, in the order of the file. There can be several of the same kind,
     /// for example for several artists.
     pub fn tags(&self) -> &[Tag] {
@@ -360,7 +432,7 @@ impl Metadata {
             };
             for (_, data) in boxes(item.0).filter(|(kind, _)| kind == b"data") {
                 if let Some(value) = value(&kind, tag_kind, data) {
-                    self.add(tag_kind, &name, value);
+                    self.push(tag_kind, &name, value);
                 }
             }
         }
@@ -375,17 +447,285 @@ impl Metadata {
                 return;
             };
             let value = TagValue::Text(decode(text));
-            self.add(short_kind(&kind), &latin1(&kind), value);
+            let kind_of_tag = short_kind(&kind);
+            // Files can have the same in the new way too.
+            let is_there = |tag: &Tag| tag.kind == kind_of_tag && tag.value == value;
+            if kind_of_tag == TagKind::Other || !self.tags.iter().any(is_there) {
+                self.push(kind_of_tag, &latin1(&kind), value);
+            }
         }
     }
 
-    fn add(&mut self, kind: TagKind, name: &str, value: TagValue) {
+    fn push(&mut self, kind: TagKind, name: &str, value: TagValue) {
         self.tags.push(Tag {
             kind,
             name: name.to_string(),
             value,
         });
     }
+}
+
+/// Tags that go together under one name.
+type Group = (Vec<u8>, Vec<TagValue>);
+
+/// Puts tags with the same name together, and leaves out what is there twice.
+fn group(tags: &[Tag], rename: impl Fn(&Tag) -> (Vec<u8>, TagValue)) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut places = HashMap::new();
+    for tag in tags {
+        let (name, value) = rename(tag);
+        let place = *places.entry(name.clone()).or_insert(groups.len());
+        match groups.get_mut(place) {
+            // This stays fast even if a damaged file has a great many.
+            Some((_, values)) if values.iter().take(50).any(|other| *other == value) => {}
+            Some((_, values)) => values.push(value),
+            None => groups.push((name, vec![value])),
+        }
+    }
+    groups
+}
+
+/// Adds the metadata to the contents of `moov`. `udta` is what else there is for
+/// the box of this name.
+pub(crate) fn put_metadata(out: &mut Vec<u8>, format: Format, metadata: &Metadata, udta: &[u8]) {
+    let tags = &metadata.tags;
+    let mut udta = udta.to_vec();
+    match format {
+        Format::Mp4 if !tags.is_empty() => put_box(&mut udta, b"meta", |out| {
+            put_u32s(out, &[0]);
+            put_box(out, b"hdlr", |out| {
+                out.extend(b"\0\0\0\0\0\0\0\0mdirappl\0\0\0\0\0\0\0\0\0");
+            });
+            put_box(out, b"ilst", |out| {
+                for (name, values) in group(tags, for_mp4) {
+                    put_short(out, &name, &values);
+                }
+            });
+        }),
+        Format::Mp4 => {}
+        Format::Mov => {
+            // Many programs only know the old way, which is only for text that is
+            // not too long.
+            let texts = tags.iter().filter(|tag| {
+                let is_text = matches!(&tag.value, TagValue::Text(text) if text.len() <= 0xffff);
+                is_text && old_name(tag.kind).is_some()
+            });
+            let texts: Vec<Tag> = texts.cloned().collect();
+            let rename = |tag: &Tag| {
+                let name = old_name(tag.kind).unwrap_or(b"\xa9inf");
+                (name.to_vec(), tag.value.clone())
+            };
+            for (name, values) in group(&texts, rename) {
+                put_box(&mut udta, &four(&name), |out| {
+                    for value in &values {
+                        let TagValue::Text(text) = value else {
+                            continue;
+                        };
+                        out.extend((text.len() as u16).to_be_bytes());
+                        // An unknown language, so that it is UTF-8.
+                        out.extend(0x55c4u16.to_be_bytes());
+                        out.extend(text.bytes());
+                    }
+                });
+            }
+            if !tags.is_empty() {
+                put_box(out, b"meta", |out| put_long(out, &group(tags, for_mov)));
+            }
+        }
+    }
+    if !udta.is_empty() {
+        put_box(out, b"udta", |out| out.extend(udta));
+    }
+}
+
+/// Adds the contents of a `meta` box with long names.
+fn put_long(out: &mut Vec<u8>, groups: &[Group]) {
+    put_box(out, b"hdlr", |out| {
+        out.extend([0; 8]);
+        out.extend(b"mdta");
+        out.extend([0; 13]);
+    });
+    put_box(out, b"keys", |out| {
+        put_u32s(out, &[0, groups.len() as u32]);
+        for (name, _) in groups {
+            put_box(out, b"mdta", |out| out.extend(name));
+        }
+    });
+    put_box(out, b"ilst", |out| {
+        for (number, (_, values)) in (1u32..).zip(groups) {
+            put_box(out, &number.to_be_bytes(), |out| {
+                values.iter().for_each(|value| put_value(out, b"", value));
+            });
+        }
+    });
+}
+
+/// Adds a tag with a name of four characters, or one that a program made up.
+fn put_short(out: &mut Vec<u8>, name: &[u8], values: &[TagValue]) {
+    if name.len() == 4 {
+        put_box(out, &four(name), |out| {
+            values.iter().for_each(|value| put_value(out, name, value));
+        });
+        return;
+    }
+    let own = name.strip_prefix(OWN_NAME).unwrap_or(name);
+    let mut parts = own.splitn(2, |&byte| byte == b':');
+    let (mean, name) = match (name.len() > own.len(), parts.next(), parts.next()) {
+        (true, Some(mean), Some(name)) => (mean, name),
+        _ => (&b"com.apple.iTunes"[..], own),
+    };
+    put_box(out, b"----", |out| {
+        for (kind, text) in [(b"mean", mean), (b"name", name)] {
+            put_box(out, kind, |out| {
+                put_u32s(out, &[0]);
+                out.extend(text);
+            });
+        }
+        values.iter().for_each(|value| put_value(out, b"", value));
+    });
+}
+
+/// Adds a `data` box.
+fn put_value(out: &mut Vec<u8>, name: &[u8], value: &TagValue) {
+    put_box(out, b"data", |out| {
+        let mut put = |data_type: u32, data: &[u8]| {
+            put_u32s(out, &[data_type, 0]);
+            out.extend(data);
+        };
+        match value {
+            TagValue::Text(text) => put(1, text.as_bytes()),
+            TagValue::Integer(number) => {
+                let smallest = [1, 2, 4].into_iter().find(|&size| {
+                    let limit = 1i64 << (8 * size - 1);
+                    (-limit..limit).contains(number)
+                });
+                // Some programs want these to have a certain size.
+                let usual = match name {
+                    b"tmpo" => 2,
+                    b"tvsn" | b"tves" => 4,
+                    _ => 1,
+                };
+                let size = smallest.unwrap_or(8).max(usual);
+                put(21, &number.to_be_bytes()[8 - size..]);
+            }
+            TagValue::Float(number) => match *number as f32 {
+                short if f64::from(short) == *number => put(23, &short.to_be_bytes()),
+                _ => put(24, &number.to_be_bytes()),
+            },
+            TagValue::NumberOf(number, count) => {
+                let [a, b] = number.to_be_bytes();
+                let [c, d] = count.to_be_bytes();
+                let size = if name == b"trkn" { 8 } else { 6 };
+                put(0, &[0, 0, a, b, c, d, 0, 0][..size]);
+            }
+            TagValue::Picture(picture) => {
+                let data_type = match picture.format {
+                    PictureFormat::Gif => 12,
+                    PictureFormat::Jpeg => 13,
+                    PictureFormat::Png => 14,
+                    PictureFormat::Bmp => 27,
+                    PictureFormat::Other => 0,
+                };
+                put(data_type, &picture.data);
+            }
+            TagValue::Data(data_type, data) => put(*data_type, data),
+        }
+    });
+}
+
+/// Name and value for a new MP4 file.
+fn for_mp4(tag: &Tag) -> (Vec<u8>, TagValue) {
+    let mut value = tag.value.clone();
+    let known = SHORT_NAMES.iter().find(|known| known.1 == tag.kind);
+    let name = match known {
+        Some((name, _)) => name.to_vec(),
+        None => {
+            let short: Option<Vec<u8>> = tag.name.chars().map(|c| u8::try_from(c).ok()).collect();
+            let short = short.filter(|name| name.len() == 4 && name != b"----");
+            let mut name = short.unwrap_or_else(|| cut(&tag.name, 2 * MAX_NAME).into());
+            if known_short(&name) {
+                // This would become something else.
+                name.splice(..0, *b"----:com.apple.iTunes:");
+            }
+            name
+        }
+    };
+    match (tag.kind, &tag.value) {
+        (TagKind::Track | TagKind::Disc, _) => match number_of(&tag.value) {
+            Some((number, count)) => value = TagValue::NumberOf(number, count),
+            None => return ([OWN_NAME, b"com.apple.iTunes:", &name].concat(), value),
+        },
+        (TagKind::Season | TagKind::Episode, TagValue::Text(text)) => {
+            if let Ok(number) = text.trim().parse() {
+                value = TagValue::Integer(number);
+            }
+        }
+        (_, TagValue::NumberOf(number, count)) => {
+            value = TagValue::Text(format!("{number}/{count}"));
+        }
+        _ => {}
+    }
+    (name, value)
+}
+
+/// Name and value for a new MOV file.
+fn for_mov(tag: &Tag) -> (Vec<u8>, TagValue) {
+    let value = match &tag.value {
+        TagValue::NumberOf(number, 0) => TagValue::Text(number.to_string()),
+        TagValue::NumberOf(number, count) => TagValue::Text(format!("{number}/{count}")),
+        value => value.clone(),
+    };
+    let known = LONG_NAMES.iter().find(|known| known.1 == tag.kind);
+    let name = match (tag.kind, known) {
+        // Apple has no names for these. FFmpeg uses the same ones.
+        (TagKind::AlbumArtist | TagKind::Track | TagKind::Disc | TagKind::Lyrics, Some(known)) => {
+            known.0.to_string()
+        }
+        (TagKind::LongDescription, _) => "synopsis".to_string(),
+        (TagKind::Show, _) => "show".to_string(),
+        (TagKind::Season, _) => "season_number".to_string(),
+        (TagKind::Episode, _) => "episode_sort".to_string(),
+        (TagKind::Date, _) => match &tag.value {
+            TagValue::Text(text) if text.len() > 4 => format!("{PREFIX}creationdate"),
+            _ => format!("{PREFIX}year"),
+        },
+        (_, Some(known)) => format!("{PREFIX}{}", known.0),
+        (_, None) => cut(&tag.name, MAX_NAME).to_string(),
+    };
+    (name.into_bytes(), value)
+}
+
+/// The name of a kind in `udta` of a MOV file.
+fn old_name(kind: TagKind) -> Option<&'static [u8; 4]> {
+    let mut names = SHORT_NAMES.iter();
+    let known = names.find(|known| known.1 == kind && known.0[0] == 0xa9)?;
+    match kind {
+        // The program that made it has another name here.
+        TagKind::Encoder => Some(b"\xa9swr"),
+        _ => Some(known.0),
+    }
+}
+
+/// Reads for example `3/12`.
+fn number_of(value: &TagValue) -> Option<(u16, u16)> {
+    match value {
+        TagValue::NumberOf(number, count) => Some((*number, *count)),
+        TagValue::Integer(number) => Some((u16::try_from(*number).ok()?, 0)),
+        TagValue::Text(text) => {
+            let (number, count) = text.split_once('/').unwrap_or((text, "0"));
+            Some((number.trim().parse().ok()?, count.trim().parse().ok()?))
+        }
+        _ => None,
+    }
+}
+
+fn known_short(name: &[u8]) -> bool {
+    SHORT_NAMES.iter().any(|known| known.0 == name)
+}
+
+/// Takes a name that is known to have four characters.
+fn four(name: &[u8]) -> [u8; 4] {
+    name.try_into().unwrap_or(*b"----")
 }
 
 fn short_kind(name: &[u8; 4]) -> TagKind {
