@@ -1,8 +1,12 @@
 //! Writing `ftyp` and `moov`.
 
+use std::time::Duration;
+
 use crate::boxes::{put_box, put_u32s};
+use crate::chapters::put_chpl;
+use crate::metadata::put_metadata;
 use crate::writer::TrackWriter;
-use crate::{Codec, Edit, Error, Format, Result, TrackKind};
+use crate::{Chapter, Codec, Edit, Error, Format, Metadata, Result, TrackKind};
 
 const NORMAL_RATE: i32 = 0x1_0000;
 
@@ -144,8 +148,22 @@ fn divisor(a: u32, b: u32) -> u32 {
     }
 }
 
+/// How long the longest track is.
+pub(crate) fn duration(tracks: &[TrackWriter]) -> Duration {
+    let (timescale, timings) = timing(tracks);
+    let duration = timings.iter().map(|timing| timing.duration).max();
+    let nanos = scale(duration.unwrap_or(0), timescale, 1_000_000_000, 0);
+    Duration::from_nanos(nanos)
+}
+
 /// Adds the `moov` box.
-pub(crate) fn put_movie(out: &mut Vec<u8>, format: Format, tracks: &[TrackWriter]) -> Result<()> {
+pub(crate) fn put_movie(
+    out: &mut Vec<u8>,
+    format: Format,
+    tracks: &[TrackWriter],
+    metadata: &Metadata,
+    chapters: &[Chapter],
+) -> Result<()> {
     let (timescale, timings) = timing(tracks);
     let duration = timings.iter().map(|timing| timing.duration).max();
     let duration = duration.unwrap_or(0);
@@ -164,9 +182,21 @@ pub(crate) fn put_movie(out: &mut Vec<u8>, format: Format, tracks: &[TrackWriter
             out.extend([0; 24]);
             put_u32s(out, &[tracks.len() as u32 + 1]);
         });
+        // Text comes first, because programs may only look at one of them.
+        let of_chapters = (1..).zip(tracks).filter(|(_, track)| track.is_chapters);
+        let mut chapter_ids: Vec<(u32, bool)> = of_chapters
+            .map(|(id, track)| (id, track.settings.kind != TrackKind::Text))
+            .collect();
+        chapter_ids.sort_by_key(|&(_, is_picture)| is_picture);
+        let chapter_ids: Vec<u32> = chapter_ids.iter().map(|&(id, _)| id).collect();
         for (index, (track, timing)) in tracks.iter().zip(&timings).enumerate() {
-            put_track(out, format, index as u32 + 1, track, timing);
+            put_track(out, format, index as u32 + 1, track, timing, &chapter_ids);
         }
+        let mut more = Vec::new();
+        if format == Format::Mp4 && !chapters.is_empty() {
+            put_chpl(&mut more, chapters);
+        }
+        put_metadata(out, format, metadata, &more);
     });
     // All boxes in it are shorter.
     match u32::try_from(out.len() - start) {
@@ -196,7 +226,14 @@ fn put_creation(out: &mut Vec<u8>, is_long: bool) {
     put_time(out, is_long, 0);
 }
 
-fn put_track(out: &mut Vec<u8>, format: Format, id: u32, track: &TrackWriter, timing: &Timing) {
+fn put_track(
+    out: &mut Vec<u8>,
+    format: Format,
+    id: u32,
+    track: &TrackWriter,
+    timing: &Timing,
+    chapter_ids: &[u32],
+) {
     const IS_ENABLED: u32 = 1;
     const IS_IN_MOVIE: u32 = 2;
 
@@ -216,6 +253,11 @@ fn put_track(out: &mut Vec<u8>, format: Format, id: u32, track: &TrackWriter, ti
         });
         if !timing.edits.is_empty() {
             put_box(out, b"edts", |out| put_edits(out, &timing.edits));
+        }
+        if !track.is_chapters && !chapter_ids.is_empty() {
+            put_box(out, b"tref", |out| {
+                put_box(out, b"chap", |out| put_u32s(out, chapter_ids));
+            });
         }
         put_box(out, b"mdia", |out| {
             put_box(out, b"mdhd", |out| {
@@ -260,6 +302,11 @@ fn put_track(out: &mut Vec<u8>, format: Format, id: u32, track: &TrackWriter, ti
                 put_box(out, b"stbl", |out| put_table(out, track, timing));
             });
         });
+        if let Some(name) = &settings.name {
+            put_box(out, b"udta", |out| {
+                put_box(out, b"name", |out| out.extend(name.bytes()));
+            });
+        }
     });
 }
 

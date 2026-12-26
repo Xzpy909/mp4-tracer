@@ -282,7 +282,7 @@ fn tags_and_chapters_match_ffmpeg() {
             &path,
         );
         let output = String::from_utf8(output).unwrap();
-        let metadata = reader.metadata();
+        let metadata = reader.metadata().clone();
         let mut count = 0;
         for (key, kind) in [
             ("title", TagKind::Title),
@@ -320,6 +320,50 @@ fn tags_and_chapters_match_ffmpeg() {
             let theirs: Vec<_> = theirs.split(',').collect();
             let start = format!("{:.6}", ours.start.as_secs_f64());
             assert_eq!([&start, &ours.title[..]], [theirs[3], theirs[6]], "{name}");
+        }
+        let titles = |chapters: &str| -> Vec<String> {
+            let fields = chapters.lines().map(|line| {
+                let fields: Vec<_> = line.split(',').collect();
+                format!("{} {}", fields[3], fields[6])
+            });
+            fields.collect()
+        };
+        for (format, extension) in [(Format::Mp4, "mp4"), (Format::Mov, "mov")] {
+            let copied = copy(&data, format).unwrap();
+            let path = path.with_extension(format!("copy.{extension}"));
+            std::fs::write(&path, &copied).unwrap();
+            let name = format!("{name}, copied to {extension}");
+            let tags = run(
+                "ffprobe",
+                "-of default=nk=0:nw=1 -show_entries format_tags",
+                &path,
+            );
+            let tags = String::from_utf8(tags).unwrap();
+            for line in [
+                "title=Moonforge ☾",
+                "artist=Whiplash",
+                "album=Calypso",
+                "genre=Jazz",
+                "date=2020",
+                "comment=Hello",
+                "copyright=nobody",
+            ] {
+                assert!(tags.contains(&format!("TAG:{line}\n")), "{name}: {tags}");
+            }
+            let cover = open(&copied).unwrap().metadata().cover().cloned();
+            assert_eq!(cover.as_ref(), metadata.cover(), "{name}");
+            let chapters = run("ffprobe", "-of csv=p=0 -show_chapters", &path);
+            let chapters = String::from_utf8(chapters).unwrap();
+            assert_eq!(titles(&chapters), titles(&output), "{name}");
+            // No track with chapters counts as subtitles.
+            let streams = run(
+                "ffprobe",
+                "-of csv=p=0 -show_entries stream=codec_type",
+                &path,
+            );
+            let streams = String::from_utf8(streams).unwrap();
+            assert!(!streams.contains("subtitle"), "{name}: {streams}");
+            std::fs::remove_file(&path).unwrap();
         }
         std::fs::remove_file(&path).unwrap();
     }

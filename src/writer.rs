@@ -1,11 +1,16 @@
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::time::Duration;
 
 use crate::boxes::{put_box, put_u32s};
+use crate::chapters::{MAX_TIME, chapter_samples, chapter_track};
 use crate::description::Units;
 use crate::entry::Entry;
-use crate::movie::{put_file_type, put_movie};
+use crate::movie::{duration, put_file_type, put_movie};
 use crate::track::MAX_SAMPLES;
-use crate::{Edit, Error, Format, Reader, Result, Sample, SampleDescription, Track, TrackKind};
+use crate::{
+    Chapter, Edit, Error, Format, Metadata, Reader, Result, Sample, SampleDescription, Track,
+    TrackKind,
+};
 
 /// Makes an MP4 or MOV file.
 ///
@@ -56,6 +61,9 @@ pub struct Writer<W: Write + Seek> {
     /// The track of the last sample.
     last_track: Option<usize>,
     sample_count: u64,
+    /// `None` if nothing was set or copied.
+    metadata: Option<Metadata>,
+    chapters: Option<Vec<Chapter>>,
 }
 
 /// What a new track is like.
@@ -65,6 +73,7 @@ pub struct TrackSettings {
     pub(crate) timescale: u32,
     pub(crate) language: [u8; 3],
     pub(crate) is_enabled: bool,
+    pub(crate) name: Option<String>,
     pub(crate) matrix: [i32; 9],
     pub(crate) placement: [u8; 6],
     pub(crate) size: [u32; 2],
@@ -119,6 +128,8 @@ pub(crate) struct TrackWriter {
     pub end: i64,
     /// Those of a copied track.
     pub edits: Option<CopiedEdits>,
+    /// Whether it has the names or pictures of chapters for the others.
+    pub is_chapters: bool,
 }
 
 /// Samples that are next to each other in the file.
@@ -144,7 +155,7 @@ pub(crate) struct CopiedEdits {
     pub shift: i64,
 }
 
-const IDENTITY: [i32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
+pub(crate) const IDENTITY: [i32; 9] = [0x1_0000, 0, 0, 0, 0x1_0000, 0, 0, 0, 0x4000_0000];
 
 impl SampleInfo {
     /// A key sample that is decoded when it is presented, like all in most
@@ -197,6 +208,7 @@ impl TrackSettings {
             timescale,
             language: *b"und",
             is_enabled: true,
+            name: None,
             matrix: IDENTITY,
             placement,
             size,
@@ -219,6 +231,7 @@ impl TrackSettings {
             timescale: track.timescale(),
             language: language.unwrap_or(*b"und"),
             is_enabled: track.is_enabled(),
+            name: track.name().map(String::from),
             matrix: track.matrix(),
             placement: appearance.placement,
             size: appearance.size,
@@ -230,6 +243,12 @@ impl TrackSettings {
     /// Sets the language, as three letters (ISO 639-2) such as `eng`.
     pub fn with_language(mut self, language: [u8; 3]) -> TrackSettings {
         self.language = language;
+        self
+    }
+
+    /// Sets the name, for example to tell a commentary from the usual sound.
+    pub fn with_name(mut self, name: impl Into<String>) -> TrackSettings {
+        self.name = Some(name.into());
         self
     }
 
@@ -295,6 +314,8 @@ impl<W: Write + Seek> Writer<W> {
             tracks: Vec::new(),
             last_track: None,
             sample_count: 0,
+            metadata: None,
+            chapters: None,
         })
     }
 
@@ -326,22 +347,32 @@ impl<W: Write + Seek> Writer<W> {
         if units.any(|units| units != first) {
             return Err(Error::Unsupported("different audio in one track"));
         }
-        self.tracks.push(TrackWriter {
-            settings,
-            entries,
-            units: first,
-            count: 0,
-            sizes: Vec::new(),
-            durations: Vec::new(),
-            time_offsets: Vec::new(),
-            keys: Vec::new(),
-            chunks: Vec::new(),
-            first_decode_time: 0,
-            last: None,
-            end: 0,
-            edits: None,
-        });
+        self.tracks.push(TrackWriter::new(settings, entries, first));
         Ok(self.tracks.len() - 1)
+    }
+
+    /// Sets the title, cover and other tags. This replaces what was copied, and
+    /// [`Writer::copy`] does not replace it.
+    ///
+    /// MOV files get the text of the usual tags in the old way too, for programs
+    /// that do not know the new one.
+    pub fn set_metadata(&mut self, metadata: Metadata) {
+        self.metadata = Some(metadata);
+    }
+
+    /// Sets the chapters. This replaces what was copied, and [`Writer::copy`]
+    /// does not replace it.
+    ///
+    /// They become a text track, which has no gaps: each goes on until the next
+    /// one starts. Those that start after the end of the file are left out. MP4
+    /// files also get the first 255 in the way of Nero.
+    pub fn set_chapters(&mut self, mut chapters: Vec<Chapter>) -> Result<()> {
+        if chapters.iter().any(|chapter| chapter.start > MAX_TIME) {
+            return Err(Error::InvalidInput("a chapter starts too late"));
+        }
+        chapters.sort_by_key(|chapter| chapter.start);
+        self.chapters = Some(chapters);
+        Ok(())
     }
 
     /// Writes the next sample of a track, in decoding order. `info` can also be
@@ -382,22 +413,39 @@ impl<W: Write + Seek> Writer<W> {
     /// Copies whole tracks from another file, without coding them again. Takes
     /// their indices in [`Reader::tracks`], and returns those of the new tracks.
     ///
-    /// Size, rotation, language and edits stay the same. Titles and the like are
-    /// not copied, and neither are links between tracks such as chapters.
+    /// Size, rotation, language, name and edits stay the same. This also copies
+    /// the metadata and the chapters of the file, unless there are some already,
+    /// from [`Writer::set_metadata`], [`Writer::set_chapters`] or an earlier copy.
+    ///
+    /// Tracks with the names of chapters are written anew at the end, with the
+    /// first of those in `tracks` or else what [`Reader::chapters`] returns. They
+    /// are `None` in the result.
     ///
     /// This does not change what [`Reader::next_packet`] returns next.
     pub fn copy<R: Read + Seek>(
         &mut self,
         reader: &mut Reader<R>,
         tracks: &[usize],
-    ) -> Result<Vec<usize>> {
+    ) -> Result<Vec<Option<usize>>> {
         reader.read_all_fragments()?;
-        let mut settings = Vec::new();
-        for &index in tracks {
-            let track = reader.tracks().get(index);
-            let track = track.ok_or(Error::InvalidInput("there is no such track"))?;
-            settings.push(TrackSettings::like(track));
-        }
+        let all = tracks.iter().map(|&index| reader.tracks().get(index));
+        let all: Option<Vec<&Track>> = all.collect();
+        let all = all.ok_or(Error::InvalidInput("there is no such track"))?;
+        let is_name = |track: &Track| track.is_chapters() && track.kind() == TrackKind::Text;
+        let are_names: Vec<bool> = all.iter().map(|track| is_name(track)).collect();
+        let settings = all.iter().filter(|track| !is_name(track));
+        let settings: Vec<_> = settings.map(|track| TrackSettings::like(track)).collect();
+        let with_names = tracks.iter().zip(&are_names);
+        let names = with_names.clone().find(|(_, is_name)| **is_name);
+        let names = names.map(|(&index, _)| index);
+        let others = with_names.filter(|(_, is_name)| !**is_name);
+        let others: Vec<usize> = others.map(|(&index, _)| index).collect();
+
+        let chapters = match (&self.chapters, names) {
+            (Some(_), _) => None,
+            (None, Some(track)) => Some(reader.chapters_of_track(track)?),
+            (None, None) => Some(reader.chapters()?),
+        };
         // None is added if one of them is not possible.
         let count = self.tracks.len();
         for settings in settings {
@@ -406,15 +454,14 @@ impl<W: Write + Seek> Writer<W> {
                 return Err(error);
             }
         }
-        self.copy_samples(reader, tracks, count)?;
-        for (writer, &index) in self.tracks[count..].iter_mut().zip(tracks) {
+        self.copy_samples(reader, &others, count)?;
+        for (writer, &index) in self.tracks[count..].iter_mut().zip(&others) {
             let track = &reader.tracks()[index];
+            writer.is_chapters = track.is_chapters();
             if !track.edits().is_empty() && track.movie_timescale() > 0 {
                 let mut edits = track.edits().to_vec();
-                if let Some(last) = edits
-                    .last_mut()
-                    .filter(|edit| track.is_open && edit.start.is_some())
-                {
+                let last = edits.last_mut();
+                if let Some(last) = last.filter(|edit| track.is_open && edit.start.is_some()) {
                     // Fragments may come after what it was made for.
                     last.duration = 0;
                 }
@@ -425,7 +472,19 @@ impl<W: Write + Seek> Writer<W> {
                 });
             }
         }
-        Ok((count..self.tracks.len()).collect())
+        if let Some(mut chapters) = chapters.filter(|chapters| !chapters.is_empty()) {
+            // Damaged files can have any time.
+            chapters.retain(|chapter| chapter.start <= MAX_TIME);
+            self.set_chapters(chapters)?;
+        }
+        if self.metadata.is_none() && !reader.metadata().tags().is_empty() {
+            self.metadata = Some(reader.metadata().clone());
+        }
+        let mut new = count..self.tracks.len();
+        let indices = are_names.iter();
+        Ok(indices
+            .map(|is_name| if *is_name { None } else { new.next() })
+            .collect())
     }
 
     /// Copies samples to the new tracks, of which `first` is the first.
@@ -469,6 +528,10 @@ impl<W: Write + Seek> Writer<W> {
         for track in &mut self.tracks {
             track.complete();
         }
+        let mut chapters = self.chapters.take().unwrap_or_default();
+        let end = duration(&self.tracks);
+        chapters.retain(|chapter| chapter.start < end);
+        self.write_chapters(&chapters, end)?;
         let mut header = Vec::new();
         // The box before the data stays empty, or becomes a part of its header.
         let size = self.position - self.data_start;
@@ -485,7 +548,9 @@ impl<W: Write + Seek> Writer<W> {
             }
         };
         let mut movie = Vec::new();
-        put_movie(&mut movie, self.format, &self.tracks)?;
+        let metadata = self.metadata.take().unwrap_or_default();
+        let (format, tracks) = (self.format, &self.tracks);
+        put_movie(&mut movie, format, tracks, &metadata, &chapters)?;
         self.out.write_all(&movie)?;
         self.out.seek(SeekFrom::Start(self.start + header_start))?;
         self.out.write_all(&header)?;
@@ -494,6 +559,23 @@ impl<W: Write + Seek> Writer<W> {
         self.out.flush()?;
         let out = self.out.into_inner();
         out.map_err(|error| Error::Io(error.into_error()))
+    }
+
+    /// Adds a text track with the chapters, which start before `end`.
+    fn write_chapters(&mut self, chapters: &[Chapter], end: Duration) -> Result<()> {
+        if chapters.is_empty() {
+            return Ok(());
+        }
+        let (settings, entry) = chapter_track(self.format);
+        let track = self.tracks.len();
+        self.tracks
+            .push(TrackWriter::new(settings, vec![entry], None));
+        self.tracks[track].is_chapters = true;
+        for (info, data) in chapter_samples(chapters, end) {
+            self.write_sample(track, info, &data)?;
+        }
+        self.tracks[track].complete();
+        Ok(())
     }
 
     fn check(&self) -> Result<()> {
@@ -505,6 +587,25 @@ impl<W: Write + Seek> Writer<W> {
 }
 
 impl TrackWriter {
+    fn new(settings: TrackSettings, entries: Vec<Entry>, units: Option<Units>) -> TrackWriter {
+        TrackWriter {
+            settings,
+            entries,
+            units,
+            count: 0,
+            sizes: Vec::new(),
+            durations: Vec::new(),
+            time_offsets: Vec::new(),
+            keys: Vec::new(),
+            chunks: Vec::new(),
+            first_decode_time: 0,
+            last: None,
+            end: 0,
+            edits: None,
+            is_chapters: false,
+        }
+    }
+
     /// Adds a sample to the tables. `continues` tells whether the data before
     /// it is of this track too. On failure nothing changes.
     fn add(&mut self, info: SampleInfo, size: usize, offset: u64, continues: bool) -> Result<()> {

@@ -4,7 +4,7 @@
 
 use std::io::Cursor;
 
-use mp4_tracer::{Format, Reader, Result, Writer};
+use mp4_tracer::{Format, Reader, Result, TrackKind, Writer};
 
 pub const CLIPS: [&str; 3] = ["clip.mp4", "clip-fragments.mp4", "clip-pcm.mov"];
 
@@ -22,7 +22,13 @@ pub fn copy(data: &[u8], format: Format) -> Result<Vec<u8>> {
     let mut reader = open(data)?;
     let all: Vec<_> = (0..reader.tracks().len()).collect();
     let mut writer = Writer::new(Cursor::new(Vec::new()), format)?;
-    assert_eq!(writer.copy(&mut reader, &all)?, all);
+    let mut next = 0..;
+    let new = reader.tracks().iter().map(|track| {
+        let is_names = track.is_chapters() && track.kind() == TrackKind::Text;
+        if is_names { None } else { next.next() }
+    });
+    let new: Vec<Option<usize>> = new.collect();
+    assert_eq!(writer.copy(&mut reader, &all)?, new);
     Ok(writer.finish()?.into_inner())
 }
 

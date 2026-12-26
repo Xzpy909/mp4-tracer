@@ -2,10 +2,14 @@
 
 mod common;
 
+use std::io::Cursor;
 use std::time::Duration;
 
-use common::{add_chapter_track, change_movie, clip, clip_with_tags, make, open, tag, words};
-use mp4_tracer::{Metadata, PictureFormat, TagKind, TagValue, TrackKind};
+use common::{add_chapter_track, change_movie, clip, clip_with_tags, copy, make, open, tag, words};
+use mp4_tracer::{
+    Chapter, Error, Format, Metadata, Picture, PictureFormat, TagKind, TagValue, TrackKind,
+    TrackSettings, Writer,
+};
 
 /// Reads the metadata of a clip with one more box in `moov`.
 fn read(more: &[u8]) -> Metadata {
@@ -213,4 +217,162 @@ fn names_of_tracks() {
     assert_eq!(reader.tracks()[0].name(), Some("Commentary"));
     let data = clip("clip.mp4");
     assert_eq!(open(&data).unwrap().tracks()[0].name(), None);
+}
+
+/// Copies a clip after `prepare` has set something.
+fn rewrite(
+    data: &[u8],
+    tracks: &[usize],
+    format: Format,
+    prepare: impl Fn(&mut Writer<Cursor<Vec<u8>>>),
+) -> Vec<u8> {
+    let mut writer = Writer::new(Cursor::new(Vec::new()), format).unwrap();
+    prepare(&mut writer);
+    writer.copy(&mut open(data).unwrap(), tracks).unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+/// Kinds and values of all tags.
+fn values(data: &[u8]) -> Vec<(TagKind, TagValue)> {
+    let reader = open(data).unwrap();
+    let tags = reader.metadata().tags().iter();
+    tags.map(|tag| (tag.kind, tag.value.clone())).collect()
+}
+
+#[test]
+fn new_files_have_metadata() {
+    let mut metadata = Metadata::new();
+    metadata.add(TagKind::Artist, "Whiplash");
+    metadata.add(TagKind::Title, "Moonforge ☾");
+    metadata.add(TagKind::Artist, "Calypso");
+    metadata.add(TagKind::Artist, "Calypso");
+    metadata.add(TagKind::Track, TagValue::NumberOf(3, 12));
+    metadata.add(TagKind::Season, 2);
+    metadata.add(TagKind::Date, "2020-02-03");
+    metadata.add(TagKind::Location, "+27.5+086.5/");
+    metadata.add(TagKind::Lyrics, "la".repeat(40_000));
+    metadata.add(TagKind::Cover, Picture::new(b"\x89PNG".to_vec()));
+    metadata.add(TagKind::Comment, "gone");
+    metadata.remove(TagKind::Comment);
+    metadata.add_other("tmpo", 120);
+    metadata.add_other("----:com.example:RATING", TagValue::Float(4.5));
+    metadata.add_other("com.example.big", i64::MIN);
+    metadata.add_other("com.example.data", TagValue::Data(0, vec![1]));
+    for format in [Format::Mp4, Format::Mov] {
+        let set = |writer: &mut Writer<_>| writer.set_metadata(metadata.clone());
+        // The clip has metadata too, which this replaces.
+        let data = rewrite(&clip_with_tags(), &[0], format, set);
+        let track = match format {
+            Format::Mp4 => TagValue::NumberOf(3, 12),
+            Format::Mov => text("3/12"),
+        };
+        let expected = [
+            (TagKind::Artist, text("Whiplash")),
+            (TagKind::Artist, text("Calypso")),
+            (TagKind::Title, text("Moonforge ☾")),
+            (TagKind::Track, track),
+            (TagKind::Season, TagValue::Integer(2)),
+            (TagKind::Date, text("2020-02-03")),
+            (TagKind::Location, text("+27.5+086.5/")),
+            (TagKind::Lyrics, text(&"la".repeat(40_000))),
+            (TagKind::Cover, Picture::new(b"\x89PNG".to_vec()).into()),
+            (TagKind::Other, TagValue::Integer(120)),
+            (TagKind::Other, TagValue::Float(4.5)),
+            (TagKind::Other, TagValue::Integer(i64::MIN)),
+            (TagKind::Other, TagValue::Data(0, vec![1])),
+        ];
+        assert_eq!(values(&data), expected, "{format:?}");
+        // Back and forth.
+        for next in [Format::Mov, Format::Mp4] {
+            let again = copy(&copy(&data, next).unwrap(), format).unwrap();
+            let again = values(&again);
+            let is_kept = |tag| again.contains(tag);
+            assert!(expected.iter().all(is_kept), "{again:?}");
+        }
+    }
+}
+
+#[test]
+fn copies_have_metadata_and_chapters() {
+    let data = clip_with_tags();
+    // With and without the track that has the chapters.
+    for tracks in [&[0, 1, 2][..], &[0, 1], &[1]] {
+        for format in [Format::Mp4, Format::Mov] {
+            let copied = rewrite(&data, tracks, format, |_| {});
+            assert_eq!(chapters(&copied), chapters(&data), "{tracks:?}");
+            let reader = open(&copied).unwrap();
+            let metadata = reader.metadata();
+            assert_eq!(metadata.text(TagKind::Title), Some("Moonforge"));
+            assert_eq!(metadata.number(TagKind::Track), Some(3));
+            assert_eq!(metadata.cover().unwrap().data, b"\xff\xd8\xff\xe0");
+            let (last, others) = reader.tracks().split_last().unwrap();
+            assert_eq!(others.len(), tracks.len().min(2));
+            assert!(last.is_chapters() && !last.is_enabled());
+            assert!(!others.iter().any(|track| track.is_chapters()));
+            assert_eq!(reader.duration(), Duration::from_secs(1));
+        }
+    }
+    // The first file decides.
+    let mut writer = Writer::new(Cursor::new(Vec::new()), Format::Mp4).unwrap();
+    writer.copy(&mut open(&data).unwrap(), &[0]).unwrap();
+    let other = add_chapter_track(&clip("clip.mp4"), &[], &[b"Other"]);
+    let new = writer.copy(&mut open(&other).unwrap(), &[1, 2, 0]).unwrap();
+    assert_eq!(new, [Some(1), None, Some(2)]);
+    let both = writer.finish().unwrap().into_inner();
+    assert_eq!(chapters(&both), chapters(&data));
+}
+
+#[test]
+fn new_files_have_chapters() {
+    let millis = Duration::from_millis;
+    let list = vec![
+        Chapter::new(millis(500), millis(800), "Zwei ☾"),
+        Chapter::new(millis(200), millis(500), "ö".repeat(200)),
+        Chapter::new(millis(2000), millis(3000), "after the end"),
+    ];
+    for format in [Format::Mp4, Format::Mov] {
+        let set = |writer: &mut Writer<_>| writer.set_chapters(list.clone()).unwrap();
+        let data = rewrite(&clip("clip.mp4"), &[0, 1], format, set);
+        let expected = [
+            (200, 500, "ö".repeat(200)),
+            (500, 800, "Zwei ☾".to_string()),
+        ];
+        assert_eq!(chapters(&data), expected);
+        // The other way, which has less room and no ends.
+        let mut data = data;
+        let at = data.windows(4).position(|kind| kind == b"chap");
+        data[at.unwrap()] = b'x';
+        let expected = [
+            (200, 500, "ö".repeat(127)),
+            (500, 1000, "Zwei ☾".to_string()),
+        ];
+        match format {
+            // Both tracks refer to it.
+            Format::Mp4 => {
+                let at = data.windows(4).position(|kind| kind == b"chap");
+                data[at.unwrap()] = b'x';
+                assert_eq!(chapters(&data), expected);
+            }
+            Format::Mov => assert_eq!(chapters(&data).len(), 2),
+        }
+    }
+    let mut writer = Writer::new(Cursor::new(Vec::new()), Format::Mp4).unwrap();
+    let late = vec![Chapter::new(Duration::MAX, Duration::MAX, "late")];
+    let result = writer.set_chapters(late);
+    assert!(matches!(result, Err(Error::InvalidInput(_))));
+}
+
+#[test]
+fn new_tracks_have_names() {
+    let data = clip("clip.mp4");
+    let reader = open(&data).unwrap();
+    let settings = TrackSettings::like(&reader.tracks()[1]).with_name("Commentary");
+    let mut writer = Writer::new(Cursor::new(Vec::new()), Format::Mp4).unwrap();
+    writer.add_track(settings).unwrap();
+    let data = writer.finish().unwrap().into_inner();
+    for format in [Format::Mp4, Format::Mov] {
+        let copied = copy(&data, format).unwrap();
+        let copied = open(&copied).unwrap();
+        assert_eq!(copied.tracks()[0].name(), Some("Commentary"));
+    }
 }
