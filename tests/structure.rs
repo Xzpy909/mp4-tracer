@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::{make, open, read_all, words};
-use mp4_tracer::{Codec, Error, Sample, Track, TrackKind};
+use common::{copy, make, open, read_all, words};
+use mp4_tracer::{Codec, Error, Format, FourCc, Sample, Track, TrackKind};
 
 const IDENTITY: [i64; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000];
 
@@ -483,6 +483,59 @@ fn a_damaged_track_does_not_hide_the_others() {
     assert_eq!(reader.tracks().len(), 1);
     assert_eq!(reader.tracks()[0].id(), 2);
     assert_eq!(reader.tracks()[0].kind(), TrackKind::Text);
+}
+
+#[test]
+fn timed_text_tells_how_it_looks() {
+    let start = [0, 0, 0, 0, 0, 0, 0, 1];
+    // Flags, alignment, background, position, and the default style.
+    let style: Vec<u8> = (1..=30).collect();
+    let fonts = make(b"ftab", &[&[0, 1, 0, 1, 5], b"Serif"]);
+    let rates = make(b"btrt", &[&[0; 12]]);
+    let with_fonts = [&style[..], &fonts].concat();
+    let cases = [
+        (with_fonts.clone(), Some(&with_fonts)),
+        // Other boxes are left out, wherever they are.
+        (
+            [&style[..], &rates, &fonts, &rates].concat(),
+            Some(&with_fonts),
+        ),
+        ([&style[..], &rates].concat(), Some(&style)),
+        (style.clone(), Some(&style)),
+        // Damaged, but the text is still there.
+        (style[..29].to_vec(), None),
+        (Vec::new(), None),
+    ];
+    for handler in [b"sbtl", b"text"] {
+        for (entry, expected) in &cases {
+            let parts = Parts {
+                handler,
+                descriptions: make(b"tx3g", &[&start, entry]),
+                ..Parts::default()
+            };
+            let data = file(&[&parts.build(1)], &[]);
+            let mut files = vec![data.clone()];
+            for format in [Format::Mp4, Format::Mov] {
+                files.push(copy(&data, format).unwrap());
+            }
+            for data in files {
+                // Copies have the whole entry as it was.
+                let whole = make(b"tx3g", &[&start, entry]);
+                assert!(data.windows(whole.len()).any(|window| window == whole));
+                let reader = open(&data).unwrap();
+                let track = &reader.tracks()[0];
+                assert_eq!(track.kind(), TrackKind::Text);
+                let description = &track.descriptions()[0];
+                assert_eq!(description.codec(), Codec::Other);
+                assert_eq!(description.config(), expected.map(|config| &config[..]));
+                if expected.is_some() {
+                    let table = description.extension(FourCc(*b"ftab"));
+                    let has_table = expected == &Some(&with_fonts);
+                    assert_eq!(table, has_table.then_some(&fonts[8..]));
+                }
+            }
+        }
+    }
 }
 
 #[test]
