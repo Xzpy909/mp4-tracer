@@ -1,6 +1,6 @@
 //! `stsd`: how the samples of a track are coded.
 
-use crate::boxes::{Fields, boxes, find};
+use crate::boxes::{Fields, boxes, find, put_box};
 use crate::{Error, Format, FourCc, Result};
 
 /// How samples are coded. Most tracks have one description for all of them.
@@ -160,6 +160,7 @@ impl SampleDescription {
         entry.take(6)?;
         let reference = usize::from(entry.u16()?);
         let mut units = None;
+        let mut text_style = None;
         let media = match handler {
             b"vide" => {
                 entry.take(16)?;
@@ -178,7 +179,14 @@ impl SampleDescription {
                 units = found;
                 Media::Audio(info)
             }
-            _ => Media::Other,
+            _ => {
+                if format == *b"tx3g" {
+                    // Flags, alignment, background, position and default style.
+                    // The text is still of use without them.
+                    text_style = entry.take(30).ok();
+                }
+                Media::Other
+            }
         };
         let extensions = entry;
         // MOV puts what the decoder needs in another box.
@@ -202,10 +210,14 @@ impl SampleDescription {
             _ => None,
         };
         let config = config.or(esds.and_then(|esds| esds.config));
+        let config = match text_style {
+            Some(style) => Some(text_config(style, extensions)),
+            None => config.map(|config| config.0.to_vec()),
+        };
         Ok(SampleDescription {
             format: FourCc(format),
             codec,
-            config: config.map(|config| config.0.to_vec()),
+            config,
             media,
             extensions: extensions.0.to_vec(),
             stored: Some(Stored {
@@ -277,6 +289,20 @@ impl SampleDescription {
     /// | MPEG-4 video, Vorbis | `DecoderSpecificInfo` |
     /// | Opus, FLAC, ALAC | The `dOps`, `dfLa` or `alac` box, without the box header |
     /// | AC-3, E-AC-3, DTS, H.263 | The `dac3`, `dec3`, `ddts` or `d263` box, without the box header |
+    /// | Subtitles with the format `tx3g` | How the text looks, see below |
+    ///
+    /// The [codec](SampleDescription::codec) of `tx3g` is [`Codec::Other`]. Its
+    /// configuration has the fields of `TextSampleEntry` in 3GPP TS 26.245, as
+    /// they are in the file:
+    ///
+    /// | Bytes | Contents |
+    /// |---|---|
+    /// | 0 to 3 | `displayFlags` |
+    /// | 4, 5 | Horizontal and vertical justification |
+    /// | 6 to 9 | Background color (RGBA) |
+    /// | 10 to 17 | Default text box: top, left, bottom, right |
+    /// | 18 to 29 | Default style (`StyleRecord`) |
+    /// | From 30 | The font table: the `ftab` box, with the box header. Nothing if the file has none |
     pub fn config(&self) -> Option<&[u8]> {
         self.config.as_deref()
     }
@@ -301,6 +327,16 @@ impl SampleDescription {
     pub fn extension(&self, kind: FourCc) -> Option<&[u8]> {
         find(Fields(&self.extensions), &[&kind.0]).map(|found| found.0)
     }
+}
+
+/// The configuration of `tx3g`: the fixed fields and the font table. Other boxes,
+/// such as `btrt`, can be before the table in the file.
+fn text_config(style: &[u8], extensions: Fields) -> Vec<u8> {
+    let mut config = style.to_vec();
+    if let Some(fonts) = find(extensions, &[b"ftab"]) {
+        put_box(&mut config, b"ftab", |out| out.extend(fonts.0));
+    }
+    config
 }
 
 /// Which codec a sample description is for.
